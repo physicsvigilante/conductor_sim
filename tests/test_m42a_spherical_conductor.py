@@ -420,8 +420,11 @@ def test_api_refuses_out_of_scope_inputs_and_distinguishes_zero_dirichlet():
         solve_spherical_conductor((problem, problem))
     with pytest.raises(UnsupportedProblem, match="nonzero FixedPotential"):
         solve_spherical_conductor(replace(problem, constraint=FixedPotential(1.)))
-    with pytest.raises(UnsupportedProblem, match="force"):
-        force_energy(solve_spherical_conductor(problem))
+    # M46 added exact force_energy for field-free SphericalConductorSolution;
+    # empty grounded sphere has zero forces and zero interaction energy.
+    empty_fe = force_energy(solve_spherical_conductor(problem))
+    assert empty_fe.charges == ()
+    assert empty_fe.energy.total_j == 0.0
     grounded = SphericalConductorProblem(1., Grounded(), sources=(_source("q", NC, 2.),))
     assert solve_spherical_conductor(replace(grounded, constraint=FixedPotential(0.))).conductor_results == (
         solve_spherical_conductor(grounded).conductor_results

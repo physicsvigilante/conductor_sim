@@ -177,10 +177,13 @@ def force_energy(solution: object) -> ForceEnergyResult:
         from .grounded_plane import GroundedPlaneSolution
         from .external_sphere import ExternalGroundedSphereSolution
         from .external_multi import ExternalMultiSphereSolution
+        from .spherical_conductor import SphericalConductorSolution
         if isinstance(solution, GroundedPlaneSolution):
             result = _plane_observables(solution)
         elif isinstance(solution, (ExternalGroundedSphereSolution, ExternalMultiSphereSolution)):
             result = _sphere_observables(solution)
+        elif isinstance(solution, SphericalConductorSolution):
+            result = _spherical_conductor_observables(solution)
         else:
             # The same exact Kelvin cavity kernel applies to a single shell
             # and the innermost cavity of a concentric nested-shell system.
@@ -1090,3 +1093,178 @@ def _cavity_observables(solution) -> ForceEnergyResult:
         'electrical constraints and potential gauge. Quasistatic displacement '
         'work is an energy difference only under those fixed conditions.')
     return ForceEnergyResult(tuple(charges), energy, method)
+
+
+def _spherical_conductor_observables(solution) -> ForceEnergyResult:
+    """Exact self-field-free force and mechanical interaction energy for M42a solutions.
+
+    Refuses M44 solutions with an unbounded UniformBackgroundField. Uses exact
+    _RootSum algebraic interval rounding across all Faraday-shielded sealed
+    cavities and the exterior region.
+    """
+    from ._spherical_precision import _RootSum, _round_vector
+    from .spherical_conductor import _EXTERIOR
+
+    problem = solution.problem
+    if problem.background_field is not None:
+        raise UnsupportedProblem(
+            'force_energy is unsupported for a spherical conductor in an unbounded uniform '
+            'background field; use outer_wall_force_n when no exterior point charges are active'
+        )
+    fixed = isinstance(problem.constraint, FixedNetCharge)
+    q_metal = Fraction(problem.constraint.charge_c) if fixed else Fraction()
+    inv_k = solution._inverse_k
+    outer_kernel = solution._kernels[_EXTERIOR]
+    outer_r = outer_kernel.radius_m
+
+    q_cav = Fraction()
+    for region, kernel in solution._kernels.items():
+        if region != _EXTERIOR:
+            for site in kernel.sites:
+                q_cav += site.charge_c
+
+    direct_u_rs = _RootSum()
+    induced_u_rs = _RootSum()
+    bg_u_rs = _RootSum()
+    charge_entries: list[tuple[Vector3, float, ChargeForce]] = []
+
+    for region, kernel in solution._kernels.items():
+        sites = kernel.sites
+        a_r = kernel.radius_m
+        a_r2 = a_r * a_r
+        is_ext = region == _EXTERIOR
+
+        img_offs = [
+            None if s.distance_sq == 0
+            else tuple((a_r2 / s.distance_sq) * x for x in s.radial_m)
+            for s in sites
+        ]
+
+        for i, si in enumerate(sites):
+            qi = si.charge_c
+            dir_rs = (_RootSum(), _RootSum(), _RootSum())
+            ind_rs = (_RootSum(), _RootSum(), _RootSum())
+            bg_rs = (_RootSum(), _RootSum(), _RootSum())
+
+            for j, sj in enumerate(sites):
+                if j == i:
+                    continue
+                qj = sj.charge_c
+                diff = tuple(
+                    Fraction(si.position_m[m]) - Fraction(sj.position_m[m])
+                    for m in range(3)
+                )
+                d2 = sum((x * x for x in diff), Fraction())
+                if j > i:
+                    direct_u_rs.add((qi * qj) / inv_k, Fraction(1) / d2)
+                for m in range(3):
+                    if diff[m]:
+                        dir_rs[m].add((qi * qj * diff[m]) / (inv_k * d2), Fraction(1) / d2)
+
+            for j, sj in enumerate(sites):
+                qj = sj.charge_c
+                img_j = img_offs[j]
+                if img_j is None:
+                    induced_u_rs.add(-(qi * qj) / (Fraction(2) * inv_k * a_r))
+                else:
+                    w = tuple(si.radial_m[m] - img_j[m] for m in range(3))
+                    w2 = sum((x * x for x in w), Fraction())
+                    rad = Fraction(1) / (w2 * sj.distance_sq)
+                    induced_u_rs.add(-(qi * qj * a_r) / (Fraction(2) * inv_k), rad)
+                    for m in range(3):
+                        if w[m]:
+                            ind_rs[m].add(-(qi * qj * a_r * w[m]) / (inv_k * w2), rad)
+
+            if is_ext and fixed:
+                di2 = si.distance_sq
+                if q_metal:
+                    for m in range(3):
+                        if si.radial_m[m]:
+                            bg_rs[m].add((qi * q_metal * si.radial_m[m]) / (inv_k * di2), Fraction(1) / di2)
+                if q_cav:
+                    for m in range(3):
+                        if si.radial_m[m]:
+                            ind_rs[m].add((qi * q_cav * si.radial_m[m]) / (inv_k * di2), Fraction(1) / di2)
+                for sj in sites:
+                    qj = sj.charge_c
+                    rad_ij = Fraction(1) / (di2 * sj.distance_sq)
+                    for m in range(3):
+                        if si.radial_m[m]:
+                            ind_rs[m].add((qi * qj * outer_r * si.radial_m[m]) / (inv_k * di2), rad_ij)
+
+            direct_v = _round_vector(dir_rs, 'direct force')
+            induced_v = _round_vector(ind_rs, 'induced force')
+            bg_v = _round_vector(bg_rs, 'background force')
+
+            cond_rs = (_RootSum(), _RootSum(), _RootSum())
+            tot_rs = (_RootSum(), _RootSum(), _RootSum())
+            for m in range(3):
+                cond_rs[m].add_scaled(ind_rs[m], Fraction(1))
+                cond_rs[m].add_scaled(bg_rs[m], Fraction(1))
+                tot_rs[m].add_scaled(dir_rs[m], Fraction(1))
+                tot_rs[m].add_scaled(cond_rs[m], Fraction(1))
+            cond_v = _round_vector(cond_rs, 'conductor force')
+            tot_v = _round_vector(tot_rs, 'total force')
+            cond_ov = cond_v if cond_v != _sum_vectors(induced_v, bg_v) else None
+            tot_ov = tot_v if tot_v != _sum_vectors(direct_v, induced_v, bg_v) else None
+
+            q_float = float(qi)
+            charge_entries.append((
+                si.position_m,
+                q_float,
+                ChargeForce(
+                    PointCharge(q_float, si.position_m),
+                    direct_v,
+                    induced_v,
+                    bg_v,
+                    _total_override_n=tot_ov,
+                    _conductor_override_n=cond_ov,
+                ),
+            ))
+
+    if fixed:
+        ext_sites = outer_kernel.sites
+        c0 = inv_k * outer_r
+        if q_cav:
+            induced_u_rs.add((q_cav * q_cav) / (Fraction(2) * c0))
+            if q_metal:
+                bg_u_rs.add((q_metal * q_cav) / c0)
+        for sj in ext_sites:
+            qj = sj.charge_c
+            if q_metal:
+                bg_u_rs.add((q_metal * qj * outer_r) / c0, Fraction(1) / sj.distance_sq)
+            if q_cav:
+                induced_u_rs.add((q_cav * qj * outer_r) / c0, Fraction(1) / sj.distance_sq)
+            for sk in ext_sites:
+                qk = sk.charge_c
+                induced_u_rs.add(
+                    (qj * qk * outer_r * outer_r) / (Fraction(2) * c0),
+                    Fraction(1) / (sj.distance_sq * sk.distance_sq),
+                )
+
+    direct_j = direct_u_rs.rounded('direct interaction energy')
+    induced_j = induced_u_rs.rounded('induced interaction energy')
+    bg_j = bg_u_rs.rounded('background interaction energy')
+    tot_u_rs = _RootSum()
+    tot_u_rs.add_scaled(direct_u_rs, Fraction(1))
+    tot_u_rs.add_scaled(induced_u_rs, Fraction(1))
+    tot_u_rs.add_scaled(bg_u_rs, Fraction(1))
+    tot_j = tot_u_rs.rounded('total interaction energy')
+    tot_j_ov = tot_j if tot_j != fsum((direct_j, induced_j, bg_j)) else None
+
+    charge_entries.sort(key=lambda item: (item[0], item[1]))
+    charges = tuple(item[2] for item in charge_entries)
+    reference = (
+        'Fixed-Q connected spherical conductor (M42a): mechanical interaction energy across '
+        'all sealed cavities and exterior; point self energies and empty-conductor Q^2/(2C0) '
+        'omitted; source-induced conductor-voltage energy (Q_cav + S_ext)^2/(2C0) enters '
+        'induced_j with factor 1/2 while Q*(Q_cav + S_ext)/C0 enters background_j in full.'
+        if fixed else
+        'Grounded connected spherical conductor (M42a): mechanical interaction energy across '
+        'all sealed cavities and exterior; point self energies omitted; regions are Faraday-decoupled.'
+    )
+    return ForceEnergyResult(
+        charges,
+        EnergyBreakdown(direct_j, induced_j, bg_j, reference, _total_override_j=tot_j_ov),
+        'exact connected spherical-conductor Kelvin images (M42a)',
+    )

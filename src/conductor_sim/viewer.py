@@ -599,6 +599,32 @@ function drawScene(){
    ctx.save();ctx.beginPath();ctx.rect(ox,oy,W-2*ox,H-2*oy);ctx.clip();
    ctx.strokeStyle='#586d7f';ctx.lineWidth=2;ctx.beginPath();
    ctx.moveTo(X(px-length*tx),Y(py-length*ty));ctx.lineTo(X(px+length*tx),Y(py+length*ty));ctx.stroke();ctx.restore();
+  }else if(s.kind==='multicavity_sphere'){
+   const [x,y]=s.center_m;
+   ctx.beginPath();
+   ctx.arc(X(x),Y(y),s.outer_radius_m*scale,0,Math.PI*2);
+   for(const cav of (s.cavities||[])){
+    if(!cav.visible||cav.radius_m<=0)continue;
+    const [cx,cy]=cav.center_m;
+    ctx.moveTo(X(cx)+cav.radius_m*scale,Y(cy));
+    ctx.arc(X(cx),Y(cy),cav.radius_m*scale,0,Math.PI*2,true);
+   }
+   ctx.fillStyle='#afbdc9';ctx.fill('evenodd');
+   ctx.strokeStyle='#586d7f';ctx.lineWidth=1.25;
+   ctx.beginPath();ctx.arc(X(x),Y(y),s.outer_radius_m*scale,0,Math.PI*2);ctx.stroke();
+   for(const cav of (s.cavities||[])){
+    if(!cav.visible||cav.radius_m<=0)continue;
+    const [cx,cy]=cav.center_m;
+    ctx.beginPath();ctx.arc(X(cx),Y(cy),cav.radius_m*scale,0,Math.PI*2);ctx.stroke();
+   }
+  }else if(s.kind==='thin_sphere'){
+   const [x,y]=s.center_m;
+   ctx.beginPath();ctx.arc(X(x),Y(y),s.radius_m*scale,0,Math.PI*2);
+   ctx.strokeStyle='#586d7f';ctx.lineWidth=2;ctx.stroke();
+  }else if(s.kind==='dielectric_interface'){
+   const [x,y]=s.center_m;
+   ctx.save();ctx.setLineDash([5,4]);ctx.strokeStyle='#0d7c75';ctx.lineWidth=1.5;
+   ctx.beginPath();ctx.arc(X(x),Y(y),s.radius_m*scale,0,Math.PI*2);ctx.stroke();ctx.restore();
   }else{
    const [x,y]=s.center_m;ctx.beginPath();ctx.arc(X(x),Y(y),s.outer_radius_m*scale,0,Math.PI*2);
    if(s.inner_radius_m>0)ctx.arc(X(x),Y(y),s.inner_radius_m*scale,0,Math.PI*2,true);
