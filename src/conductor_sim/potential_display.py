@@ -45,6 +45,8 @@ def potential_interpolation(frame):
     shapes = frame['geometry']
     planes = [s for s in shapes if s['kind'] == 'plane' and s['visible']]
     spheres = [s for s in shapes if s['kind'] == 'sphere' and s['visible']]
+    multicavity_spheres = [s for s in shapes if s['kind'] == 'multicavity_sphere' and s['visible']]
+    thin_spheres = [s for s in shapes if s['kind'] == 'thin_sphere' and s['visible']]
     filled = any(s.get('fills_metal', False) for s in shapes)
     volts = {s['name']: s['potential_v'] for s in frame['conductor_results']}
     masks = []
@@ -69,6 +71,24 @@ def potential_interpolation(frame):
             near, far = _distance_bounds(poly, shape['center_m'])
             inner, outer = shape['inner_radius_m'], shape['outer_radius_m']
             if not ((inner > 0 and far <= inner) or near >= outer):
+                return False
+        for shape in multicavity_spheres:
+            near_out, _ = _distance_bounds(poly, shape['center_m'])
+            if near_out >= shape['outer_radius_m']:
+                continue
+            inside_cavity = False
+            for cav in shape.get('cavities', ()):
+                if not cav.get('visible', True) or cav['radius_m'] <= 0:
+                    continue
+                if _distance_bounds(poly, cav['center_m'])[1] <= cav['radius_m']:
+                    inside_cavity = True
+                    break
+            if not inside_cavity:
+                return False
+        for shape in thin_spheres:
+            near, far = _distance_bounds(poly, shape['center_m'])
+            radius = shape['radius_m']
+            if not (far <= radius or near >= radius):
                 return False
         return True
 
@@ -127,7 +147,7 @@ def potential_refinements(context, plane, grid, masks, *, target_subdivisions=5,
     it need not remain blank when its subcells can be sampled safely. The
     actual mask is never sampled or bridged. No new physical model is used.
     """
-    from .solver import OutsideDomain
+    from .solver import OutsideDomain, SingularField
     from .visualization import _finite
     xs, ys = grid['x_m'], grid['y_m']
     dx, dy = xs[1]-xs[0], ys[1]-ys[0]
@@ -173,6 +193,9 @@ def potential_refinements(context, plane, grid, masks, *, target_subdivisions=5,
                         row.append(_finite(context.solution.potential_at(point), 'refined potential'))
                     except OutsideDomain:
                         regions[-1] = 'outside-domain'
+                        row.append(None)
+                    except SingularField:
+                        regions[-1] = 'surface'
                         row.append(None)
             fine['region'].append(regions)
             fine['potential_v'].append(row)

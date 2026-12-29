@@ -276,6 +276,13 @@ from .stack_switching import (
 )
 
 from .conductor_gravity import ConductingGravityEquilibrium, find_1d_equilibria
+from .composable_visuals import (
+    render_planar_stack_html,
+    sample_planar_stack_view,
+    sample_spherical_conductor_sweep,
+    sample_spherical_stack_sweep,
+    write_planar_stack_html,
+)
 
 __all__ += [
     "DielectricInterfaceCharge", "DielectricLayer", "DielectricLayerField",
@@ -285,4 +292,6 @@ __all__ += [
     "QuasistaticTransitionResult", "StackSwitchResult", "TerminalTransfer",
     "quasistatic_stack_transition", "switch_conductor_stack",
     "ConductingGravityEquilibrium", "find_1d_equilibria",
+    "sample_spherical_conductor_sweep", "sample_spherical_stack_sweep",
+    "sample_planar_stack_view", "render_planar_stack_html", "write_planar_stack_html",
 ]
