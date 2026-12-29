@@ -715,3 +715,96 @@ def test_m46_sol_v1_reproducers():
     expected_bg_j = (2e-9 * 1e-9) / (4.0 * pi * EPSILON_0 * 0.2)
     assert isclose(fe7.energy.background_j, expected_bg_j, rel_tol=1e-12)
     assert fe7.energy.background_j > 0.0
+
+
+def test_m46_sol_v2_reproducers():
+    from math import ulp
+    from conductor_sim.composable_visuals import _spherical_stack_face_density
+
+    # 1. Spherical-stack density retains finite near-wall peak when center is shifted by 1e-12 m at R=1e6 m
+    sol_cav = solve_spherical_stack(
+        SphericalStackProblem(
+            (ConcentricConductor("sh", 1e6, 2e6),),
+            (ConductorGroup(("sh",), Grounded()),),
+            center_m=(1e-12, 0.0, 0.0),
+            sources=(StackPointCharge("q", 1e-12, (1e6, 0.0, 0.0)),),
+        )
+    )
+    sigma_in = _spherical_stack_face_density(sol_cav, 0, "inner", (1.0, 0.0, 0.0))
+    # Exact Kelvin peak: -q * (a^2 - d^2) / (4*pi*a*(a-d)^3) = -q * (a+d) / (4*pi*a*(a-d)^2)
+    # With a=1e6, a-d=1e-12, a+d ~= 2e6: sigma ~= -1e-12 * 2 / (4*pi*1e-24) = -1/(2*pi) * 1e12 = -1.5915494e11
+    expected_in = -1e-12 * 2.0 / (4.0 * pi * (1e-12) ** 2)
+    assert isclose(sigma_in, expected_in, rel_tol=1e-9)
+
+    sol_ext = solve_spherical_stack(
+        SphericalStackProblem(
+            (ConcentricConductor("sp", 0.0, 1e6),),
+            (ConductorGroup(("sp",), Grounded()),),
+            center_m=(-1e-12, 0.0, 0.0),
+            sources=(StackPointCharge("q", 1e-12, (1e6, 0.0, 0.0)),),
+        )
+    )
+    sigma_out = _spherical_stack_face_density(sol_ext, 0, "outer", (1.0, 0.0, 0.0))
+    assert isclose(sigma_out, expected_in, rel_tol=1e-9)
+
+    # 2. Wide viewport with tiny off-slice cavity still marks off-slice charge as outside metal/slice
+    prob_wide = SphericalConductorProblem(
+        3e-3,
+        Grounded(),
+        cavities=(SphericalCavity("off", (0.0, 7e-11, 0.0), 3e-11),),
+        sources=(SphericalPointSource("q_off", 1e-12, (0.0, 7e-11, 0.0)),),
+    )
+    b_wide = sample_spherical_conductor_sweep(
+        [("Wide viewport off-slice", prob_wide)],
+        plane=SliceSpec(x_range_m=(-0.051, 0.051), y_range_m=(-0.051, 0.051), resolution=9),
+        seeds=[],
+    )
+    f_wide = b_wide["frames"][0]
+    assert not f_wide["geometry"][0]["cavities"][0]["visible"]
+    assert [p["surface"] for p in f_wide["profiles"]] == ["outer"]
+    html_wide = render_html(b_wide, title="Wide off-slice")
+    assert "chargeOnSlice" in html_wide and "inMetal2D" in html_wide
+
+    # 3. Spherical stack checks slice membership per face (misses inner 1e-12 face while intersecting outer 1.0 m face)
+    prob_face = SphericalStackProblem(
+        (ConcentricConductor("sh", 1e-12, 1.0),),
+        (ConductorGroup(("sh",), Grounded()),),
+    )
+    b_face = sample_spherical_stack_sweep(
+        [("Off-inner", prob_face)],
+        plane=SliceSpec(origin_m=(0.0, 5e-11, 0.0), x_range_m=(-1.5, 1.5), y_range_m=(-1.5, 1.5), resolution=9),
+        seeds=[],
+    )
+    f_face = b_face["frames"][0]
+    assert f_face["geometry"][0]["inner_radius_m"] == 0.0
+    assert [p["surface"] for p in f_face["profiles"]] == ["outer"]
+
+    # 4. Translated 1-ULP planar gap split into equal kappa=2 and kappa=4 layers preserves both layers in local coords
+    x0 = 1e6
+    gap_w = ulp(x0)
+    p_ulp = PlanarStackProblem(
+        ("L", "R"),
+        (x0, x0 + gap_w),
+        0.01,
+        (ConductorGroup(("L",), FixedPotential(0.0)), ConductorGroup(("R",), FixedPotential(3.0))),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        gap_layers=((DielectricLayer(gap_w / 2.0, 2.0), DielectricLayer(gap_w / 2.0, 4.0)),),
+    )
+    rec_ulp = sample_planar_stack_view(p_ulp, samples_per_layer=5)
+    st = rec_ulp["states"][0]
+    layers = st["gaps"][0]["layers"]
+    assert isclose(layers[0]["x_local_start_m"], 0.0, abs_tol=1e-24)
+    assert isclose(layers[0]["x_local_end_m"], gap_w / 2.0, rel_tol=1e-12)
+    assert isclose(layers[1]["x_local_start_m"], gap_w / 2.0, rel_tol=1e-12)
+    assert isclose(layers[1]["x_local_end_m"], gap_w, rel_tol=1e-12)
+    # Potential at midpoint must be 2.0 V (2:1 field ratio over equal widths -> 2 V drop in k=2, 1 V drop in k=4)
+    mid_disc = [d for d in st["profile"]["discontinuities"] if d["kind"] == "dielectric_interface"]
+    assert len(mid_disc) == 1
+    assert isclose(mid_disc[0]["x_local_m"], gap_w / 2.0, rel_tol=1e-12)
+    none_indices = [i for i, e in enumerate(st["profile"]["electric_field_v_per_m"]) if e is None]
+    assert len(none_indices) == 3
+    idx_mid = none_indices[1]
+    assert isclose(st["profile"]["potential_v"][idx_mid], 2.0, rel_tol=1e-12)
+    html_ulp = render_planar_stack_html(rec_ulp, title="Translated 1-ULP gap")
+    assert "x − x₀ (m)" in html_ulp

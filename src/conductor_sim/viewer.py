@@ -635,9 +635,37 @@ function drawScene(){
  for(const m of frame.source_masks){const [x,y,h]=project(m.center_m);if(Math.abs(h)>=m.radius_m)continue;ctx.beginPath();ctx.arc(X(x),Y(y),Math.sqrt(m.radius_m*m.radius_m-h*h)*scale,0,Math.PI*2);ctx.fillStyle='#fff';ctx.fill();ctx.setLineDash([3,2]);ctx.strokeStyle='#7d8d9c';ctx.stroke();ctx.setLineDash([])}
  if(prescribed)drawPrescribedSources(p,X,Y,project);
  drawTrajectory(p,X,Y,project);
- const sliceTol=Math.min(1e-10,1e-9*Math.min(p.x_range_m[1]-p.x_range_m[0],p.y_range_m[1]-p.y_range_m[0]));
+ function inMetal2D(x,y,shapes){
+  for(const s of shapes){
+   if(!s.visible){if(s.kind==='plane'&&s.fills_metal)return true;continue;}
+   if(s.kind==='plane'){
+    const [px,py]=s.point_m,[nx,ny]=s.normal_xy;
+    if(nx*(x-px)+ny*(y-py)<=0)return true;
+   }else if(s.kind==='multicavity_sphere'){
+    const [cx,cy]=s.center_m,d=Math.hypot(x-cx,y-cy);
+    if(d<=s.outer_radius_m){
+     let inCav=false;
+     for(const c of (s.cavities||[])){
+      if(c.visible&&c.radius_m>0&&Math.hypot(x-c.center_m[0],y-c.center_m[1])<c.radius_m){inCav=true;break;}
+     }
+     if(!inCav)return true;
+    }
+   }else if(s.kind==='sphere'){
+    const [cx,cy]=s.center_m,d=Math.hypot(x-cx,y-cy);
+    if(d<=s.outer_radius_m&&!(s.inner_radius_m>0&&d<s.inner_radius_m))return true;
+   }
+  }
+  return false;
+ }
+ function chargeOnSlice(q,f){
+  const [x,y,h]=q.slice_position_m,fp=f.plane;
+  const tol=Math.min(1e-10,1e-9*Math.min(fp.x_range_m[1]-fp.x_range_m[0],fp.y_range_m[1]-fp.y_range_m[0]));
+  if(Math.abs(h)>tol)return false;
+  if(h!==0&&inMetal2D(x,y,f.geometry))return false;
+  return true;
+ }
  for(const q of frame.charges){
-  const [x,y,h]=q.slice_position_m;if(Math.abs(h)>sliceTol)continue;
+  const [x,y,h]=q.slice_position_m;if(!chargeOnSlice(q,frame))continue;
   ctx.beginPath();
   if(heldMotion&&q.motion_role==='held')ctx.rect(X(x)-4,Y(y)-4,8,8);
   else ctx.arc(X(x),Y(y),4,0,Math.PI*2);
@@ -674,7 +702,7 @@ function drawProfile(){
  xs.forEach((x,i)=>{if(ys[i]===null){connected=false;return}if(connected)c.lineTo(X(x),Y(ys[i]));else c.moveTo(X(x),Y(ys[i]));connected=true});c.stroke();
  $('method').textContent=series.method+(isPlane?' · horizontal axis: signed distance (m)':'')+(available.length<ys.length?' · gaps: excluded samples':'');
 }
-function selectFrame(){frame=data.frames[Number($('frame').value)];resetProbe();$('case').textContent=frame.label;$('counter').textContent=(Number($('frame').value)+1)+' / '+data.frames.length;$('backend').textContent=frame.backend;$('conductors').replaceChildren();for(const q of frame.conductor_results){const tr=document.createElement('tr');for(const v of [q.name,fmt(q.potential_v),q.net_charge_c===null?'n/a':fmt(q.net_charge_c*1e9),q.inner_surface_charge_c===null?'n/a':fmt(q.inner_surface_charge_c*1e9),q.outer_surface_charge_c===null?'n/a':fmt(q.outer_surface_charge_c*1e9)])escText(tr,v,'td');$('conductors').appendChild(tr)}$('totals-note').textContent=frame.conductor_results_method||'Supplied solver conductor properties; provenance not specified.';$('density').replaceChildren();frame.profiles.forEach((s,i)=>{const o=document.createElement('option');o.value=i;o.textContent=s.conductor+' / '+s.surface;$('density').appendChild(o)});$('notes').replaceChildren();frame.notes.forEach(n=>escText($('notes'),n));if(!prescribed)escText($('notes'),'Trace terminations: '+Object.entries(frame.line_termination_counts||{}).map(([k,v])=>k+' '+v).join('; '));$('sources').replaceChildren();const sliceTolInfo=Math.min(1e-10,1e-9*Math.min(frame.plane.x_range_m[1]-frame.plane.x_range_m[0],frame.plane.y_range_m[1]-frame.plane.y_range_m[0]));frame.charges.forEach(q=>escText($('sources'),(heldMotion?'q'+q.charge_index+' · '+q.motion_role+' · ':'')+fmt(q.charge_c*1e9)+' nC at ['+q.position_m.map(fmt).join(', ')+'] m'+(Math.abs(q.slice_position_m[2])>sliceTolInfo?' (outside this slice)':'')));frame.source_masks.forEach(m=>escText($('sources'),m.kind+': radius '+fmt(m.radius_m)+' m'));if(prescribed){prescribed.field.sources.forEach((s,i)=>{const a=prescribed.source_annotations&&prescribed.source_annotations[i];escText($('sources'),'Fixed source '+(i+1)+(a?' · '+a.label+' ['+a.id+']':'')+': '+s.kind+' · '+(s.charge_c===undefined?'prescribed E = ['+s.field_v_m.map(fmt).join(', ')+'] V/m':'charge '+fmt(s.charge_c*1e9)+' nC'));});escText($('sources'),'No conductor: the colored test particle is not included in any source field.')}drawScene();if(!prescribed)drawProfile();drawSweepObservations();drawMotionObservations()}
+function selectFrame(){frame=data.frames[Number($('frame').value)];resetProbe();$('case').textContent=frame.label;$('counter').textContent=(Number($('frame').value)+1)+' / '+data.frames.length;$('backend').textContent=frame.backend;$('conductors').replaceChildren();for(const q of frame.conductor_results){const tr=document.createElement('tr');for(const v of [q.name,fmt(q.potential_v),q.net_charge_c===null?'n/a':fmt(q.net_charge_c*1e9),q.inner_surface_charge_c===null?'n/a':fmt(q.inner_surface_charge_c*1e9),q.outer_surface_charge_c===null?'n/a':fmt(q.outer_surface_charge_c*1e9)])escText(tr,v,'td');$('conductors').appendChild(tr)}$('totals-note').textContent=frame.conductor_results_method||'Supplied solver conductor properties; provenance not specified.';$('density').replaceChildren();frame.profiles.forEach((s,i)=>{const o=document.createElement('option');o.value=i;o.textContent=s.conductor+' / '+s.surface;$('density').appendChild(o)});$('notes').replaceChildren();frame.notes.forEach(n=>escText($('notes'),n));if(!prescribed)escText($('notes'),'Trace terminations: '+Object.entries(frame.line_termination_counts||{}).map(([k,v])=>k+' '+v).join('; '));$('sources').replaceChildren();const inMetalInfo=(x,y,shapes)=>{for(const s of shapes){if(!s.visible){if(s.kind==='plane'&&s.fills_metal)return true;continue;}if(s.kind==='plane'){const [px,py]=s.point_m,[nx,ny]=s.normal_xy;if(nx*(x-px)+ny*(y-py)<=0)return true;}else if(s.kind==='multicavity_sphere'){const [cx,cy]=s.center_m,d=Math.hypot(x-cx,y-cy);if(d<=s.outer_radius_m){let inCav=false;for(const c of (s.cavities||[])){if(c.visible&&c.radius_m>0&&Math.hypot(x-c.center_m[0],y-c.center_m[1])<c.radius_m){inCav=true;break;}}if(!inCav)return true;}}else if(s.kind==='sphere'){const [cx,cy]=s.center_m,d=Math.hypot(x-cx,y-cy);if(d<=s.outer_radius_m&&!(s.inner_radius_m>0&&d<s.inner_radius_m))return true;}}return false;};const sliceTolInfo=Math.min(1e-10,1e-9*Math.min(frame.plane.x_range_m[1]-frame.plane.x_range_m[0],frame.plane.y_range_m[1]-frame.plane.y_range_m[0]));frame.charges.forEach(q=>{const [qx,qy,qh]=q.slice_position_m;const offSlice=Math.abs(qh)>sliceTolInfo||(qh!==0&&inMetalInfo(qx,qy,frame.geometry));escText($('sources'),(heldMotion?'q'+q.charge_index+' · '+q.motion_role+' · ':'')+fmt(q.charge_c*1e9)+' nC at ['+q.position_m.map(fmt).join(', ')+'] m'+(offSlice?' (outside this slice)':''));});frame.source_masks.forEach(m=>escText($('sources'),m.kind+': radius '+fmt(m.radius_m)+' m'));if(prescribed){prescribed.field.sources.forEach((s,i)=>{const a=prescribed.source_annotations&&prescribed.source_annotations[i];escText($('sources'),'Fixed source '+(i+1)+(a?' · '+a.label+' ['+a.id+']':'')+': '+s.kind+' · '+(s.charge_c===undefined?'prescribed E = ['+s.field_v_m.map(fmt).join(', ')+'] V/m':'charge '+fmt(s.charge_c*1e9)+' nC'));});escText($('sources'),'No conductor: the colored test particle is not included in any source field.')}drawScene();if(!prescribed)drawProfile();drawSweepObservations();drawMotionObservations()}
 let motionPlaying=false,rafRequest=null,playClock=null,playStart=0;
 function stopMotionPlayback(){
  motionPlaying=false;if(rafRequest!==null)cancelAnimationFrame(rafRequest);rafRequest=null;playClock=null;

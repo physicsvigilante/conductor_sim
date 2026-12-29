@@ -262,6 +262,8 @@ def _spherical_seed_pool(
         x, y, h = plane.project(position)
         if abs(h) > plane_tol:
             continue
+        if h != 0.0 and context.region(plane.world((x, y))) == "metal":
+            continue
         radius = max((m.radius_m for m in context.masks if m.center_m == position), default=span * 0.002) * 1.4
         group = []
         for fraction in _progressive():
@@ -754,15 +756,15 @@ def _spherical_stack_face_density(
     if face == "inner":
         r = cond.inner_radius_m
         if conductor_index == 0 and sol._cavity is not None and sol._cavity.sites:
-            r_sq = Fraction(r) ** 2
+            r_frac = Fraction(r)
+            r_sq = r_frac * r_frac
             four_pi_a = 4.0 * pi * r
             terms = []
             for site in sol._cavity.sites:
                 radial_ex = tuple(
                     Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
                 )
-                radial_f = tuple(float(x) for x in radial_ex)
-                sep = hypot(*(r * direction[i] - radial_f[i] for i in range(3)))
+                sep = hypot(*(float(r_frac * Fraction(direction[i]) - radial_ex[i]) for i in range(3)))
                 if sep == 0.0:
                     raise SingularField("surface density is singular at a wall source")
                 a2_minus_d2 = float(r_sq - sum((x * x for x in radial_ex), Fraction()))
@@ -776,15 +778,15 @@ def _spherical_stack_face_density(
         and not sol._exterior_sublayers
         and sol._exterior.sites
     ):
-        r_sq = Fraction(r) ** 2
+        r_frac = Fraction(r)
+        r_sq = r_frac * r_frac
         four_pi_r = 4.0 * pi * r
         terms = [prob.permittivity_f_per_m * cr.potential_v / r]
         for site in sol._exterior.sites:
             radial_ex = tuple(
                 Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
             )
-            radial_f = tuple(float(x) for x in radial_ex)
-            sep = hypot(*(r * direction[i] - radial_f[i] for i in range(3)))
+            sep = hypot(*(float(r_frac * Fraction(direction[i]) - radial_ex[i]) for i in range(3)))
             if sep == 0.0:
                 raise SingularField("surface density is singular at a wall source")
             d2_minus_r2 = float(sum((x * x for x in radial_ex), Fraction()) - r_sq)
@@ -993,10 +995,11 @@ def sample_spherical_stack_sweep(
         angles = [pi * i / (profile_samples - 1) for i in range(profile_samples)]
         profiles = []
         for idx, cond in enumerate(prob.conductors):
-            if not (abs(ch) < cond.outer_radius_m and abs(ch) <= min(1e-10, 1e-9 * cond.outer_radius_m)):
-                continue
             faces = ("outer",) if cond.inner_radius_m == 0.0 else ("inner", "outer")
             for face in faces:
+                face_r = cond.inner_radius_m if face == "inner" else cond.outer_radius_m
+                if not (abs(ch) < face_r and abs(ch) <= min(1e-10, 1e-9 * face_r)):
+                    continue
                 vals = []
                 for theta in angles:
                     direction = tuple(
@@ -1042,111 +1045,121 @@ def sample_spherical_stack_sweep(
 def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer: int) -> dict:
     prob = sol.problem
     positions = prob.plate_positions_m
-    x_first, x_last = positions[0], positions[-1]
-    span = x_last - x_first
-    margin = 0.15 * span
+    pos_fracs = tuple(Fraction(p) for p in positions)
+    x_origin_f = pos_fracs[0]
+    x_origin_m = positions[0]
+    span_f = pos_fracs[-1] - pos_fracs[0]
+    margin_f = span_f * Fraction(3, 20)
 
     x_out: list[float] = []
+    x_local_out: list[float] = []
     v_out: list[float] = []
     e_out: list[float | None] = []
     discontinuities: list[dict] = []
 
-    def append_segment(x0: float, x1: float, n_pts: int, *, include_left: bool, include_right: bool, e_value: float):
-        e_clean = _finite(e_value, "planar electric field")
-        prev_x = None
+    def append_uniform_segment(x0_f: Fraction, x1_f: Fraction, n_pts: int, v_val: float, e_val: float):
+        v_clean = _finite(v_val, "planar potential")
+        e_clean = _finite(e_val, "planar electric field")
+        u0 = float(x0_f - x_origin_f)
+        u1 = float(x1_f - x_origin_f)
+        prev_u = None
         for k in range(n_pts):
-            if k == 0 and not include_left:
+            xf = x0_f + (x1_f - x0_f) * Fraction(k, n_pts - 1)
+            u = u0 if k == 0 else (u1 if k == n_pts - 1 else float(xf - x_origin_f))
+            if prev_u is not None and u <= prev_u:
                 continue
-            if k == n_pts - 1 and not include_right:
-                continue
-            if k == 0:
-                x = x0
-            elif k == n_pts - 1:
-                x = x1
-            else:
-                x = x0 + (x1 - x0) * (k / (n_pts - 1))
-                if not (x0 < x < x1):
-                    continue
-            if prev_x is not None and x <= prev_x:
-                continue
-            prev_x = x
-            x_out.append(x)
-            v_out.append(_finite(sol.potential_at(x), "planar potential"))
+            prev_u = u
+            x_out.append(_finite(float(xf), "planar x"))
+            x_local_out.append(_finite(u, "planar local x"))
+            v_out.append(v_clean)
             e_out.append(e_clean)
 
-    def append_break(bx: float, kind: str, text: str):
+    def append_break(bx_f: Fraction, bv_f: Fraction, kind: str, text: str):
+        bx = _finite(float(bx_f), "planar boundary x")
+        bu = _finite(float(bx_f - x_origin_f), "planar boundary local x")
+        bv = _finite(float(bv_f), "planar boundary potential")
         x_out.append(bx)
-        v_out.append(_finite(sol.potential_at(bx), "planar boundary potential"))
+        x_local_out.append(bu)
+        v_out.append(bv)
         e_out.append(None)
-        discontinuities.append({"x_m": bx, "kind": kind, "label": text})
+        discontinuities.append({"x_m": bx, "x_local_m": bu, "kind": kind, "label": text})
 
     # Left exterior (zero D, zero E)
-    append_segment(x_first - margin, x_first, max(3, samples_per_layer // 2 + 1),
-                   include_left=True, include_right=True, e_value=0.0)
-    append_break(x_first, "plate", prob.plate_ids[0])
+    append_uniform_segment(
+        pos_fracs[0] - margin_f, pos_fracs[0], max(3, samples_per_layer // 2 + 1),
+        sol.plate_results[0].potential_v, 0.0,
+    )
+    append_break(pos_fracs[0], sol._state.voltages[0], "plate", prob.plate_ids[0])
 
     gaps_summary = []
     for g in range(len(positions) - 1):
         sublayers = sol._gap_sublayers[g]
         d_gap = sol.gap_displacements_c_per_m2[g]
         layer_rows = []
+        v_cursor = sol._state.voltages[g]
         for idx, (lo_f, hi_f, kappa_f, e_f) in enumerate(sublayers):
-            lo, hi = float(lo_f), float(hi_f)
-            kappa = float(kappa_f)
-            e_val = float(e_f)
+            lo, hi = _finite(float(lo_f), "layer start"), _finite(float(hi_f), "layer end")
+            u_lo = _finite(float(lo_f - x_origin_f), "layer local start")
+            u_hi = _finite(float(hi_f - x_origin_f), "layer local end")
+            kappa = _finite(float(kappa_f), "relative permittivity")
+            e_val = _finite(float(e_f), "planar electric field")
             eps_layer = prob.permittivity_f_per_m if prob.gap_layers is None else EPSILON_0 * kappa
             p_val = (1.0 - EPSILON_0 / eps_layer) * d_gap
             layer_rows.append({
                 "layer_index": idx,
                 "x_start_m": lo,
                 "x_end_m": hi,
+                "x_local_start_m": u_lo,
+                "x_local_end_m": u_hi,
                 "relative_permittivity": kappa,
                 "displacement_c_per_m2": d_gap,
                 "electric_field_v_per_m": e_val,
                 "polarization_c_per_m2": p_val,
             })
-            # Sample sublayer with strictly monotone coordinates and exact piecewise-constant E
-            # so SVG lines draw cleanly up to plate / kappa boundaries without bridging across them.
-            e_clean = _finite(e_val, "planar electric field")
-            x_out.append(lo)
-            v_out.append(_finite(sol.potential_at(lo), "planar potential"))
-            e_out.append(e_clean)
-            prev_x = lo
-            for k in range(1, samples_per_layer - 1):
-                x = lo + (hi - lo) * k / (samples_per_layer - 1)
-                if not (prev_x < x < hi):
+            # Sample exact rational sublayer coordinates in local x - x0 so translated
+            # sub-ULP dielectric layers retain full separation and slope kink fidelity.
+            prev_u = None
+            for k in range(samples_per_layer):
+                xf = lo_f if k == 0 else (hi_f if k == samples_per_layer - 1 else lo_f + (hi_f - lo_f) * Fraction(k, samples_per_layer - 1))
+                u = u_lo if k == 0 else (u_hi if k == samples_per_layer - 1 else float(xf - x_origin_f))
+                if prev_u is not None and u <= prev_u:
                     continue
-                prev_x = x
-                x_out.append(x)
-                v_out.append(_finite(sol.potential_at(x), "planar potential"))
-                e_out.append(e_clean)
-            x_out.append(hi)
-            v_out.append(_finite(sol.potential_at(hi), "planar potential"))
-            e_out.append(e_clean)
+                prev_u = u
+                vf = v_cursor - (xf - lo_f) * e_f
+                x_out.append(_finite(float(xf), "planar x"))
+                x_local_out.append(_finite(u, "planar local x"))
+                v_out.append(_finite(float(vf), "planar potential"))
+                e_out.append(e_val)
+            v_cursor -= (hi_f - lo_f) * e_f
 
             if idx + 1 < len(sublayers):
                 next_kappa = float(sublayers[idx + 1][2])
                 if kappa != next_kappa:
-                    append_break(hi, "dielectric_interface", f"κ:{kappa:g}→{next_kappa:g}")
+                    append_break(hi_f, v_cursor, "dielectric_interface", f"κ:{kappa:g}→{next_kappa:g}")
 
         gaps_summary.append({
             "gap_index": g,
             "x_start_m": positions[g],
             "x_end_m": positions[g + 1],
+            "x_local_start_m": _finite(float(pos_fracs[g] - x_origin_f), "gap local start"),
+            "x_local_end_m": _finite(float(pos_fracs[g + 1] - x_origin_f), "gap local end"),
             "displacement_c_per_m2": d_gap,
             "uniform_field_v_per_m": sol.gap_fields_v_per_m[g],
             "layers": layer_rows,
         })
-        append_break(positions[g + 1], "plate", prob.plate_ids[g + 1])
+        append_break(pos_fracs[g + 1], sol._state.voltages[g + 1], "plate", prob.plate_ids[g + 1])
 
     # Right exterior (zero D, zero E)
-    append_segment(x_last, x_last + margin, max(3, samples_per_layer // 2 + 1),
-                   include_left=True, include_right=True, e_value=0.0)
+    append_uniform_segment(
+        pos_fracs[-1], pos_fracs[-1] + margin_f, max(3, samples_per_layer // 2 + 1),
+        sol.plate_results[-1].potential_v, 0.0,
+    )
 
     plates = []
-    for pos, pr in zip(positions, sol.plate_results):
+    for pos, pf, pr in zip(positions, pos_fracs, sol.plate_results):
         row = asdict(pr)
         row["x_m"] = pos
+        row["x_local_m"] = _finite(float(pf - x_origin_f), "plate local x")
         plates.append(row)
 
     notes = [
@@ -1164,11 +1177,13 @@ def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer
         "field_energy_j": sol.field_energy_j,
         "d_left_c_per_m2": prob.d_left_c_per_m2,
         "d_right_c_per_m2": prob.d_right_c_per_m2,
+        "x_origin_m": x_origin_m,
         "plates": plates,
         "gaps": gaps_summary,
         "dielectric_interfaces": [asdict(d) for d in sol.dielectric_interfaces],
         "profile": {
             "x_m": x_out,
+            "x_local_m": x_local_out,
             "potential_v": v_out,
             "electric_field_v_per_m": e_out,
             "discontinuities": discontinuities,
@@ -1306,11 +1321,14 @@ def _layer_fill(kappa: float) -> str:
 
 def _render_planar_state_svg(state: dict) -> str:
     prof = state["profile"]
-    xs = prof["x_m"]
+    x_origin = float(state.get("x_origin_m", 0.0))
+    use_local = "x_local_m" in prof
+    xs = prof["x_local_m"] if use_local else prof["x_m"]
     vs = prof["potential_v"]
     es = prof["electric_field_v_per_m"]
     x_lo, x_hi = min(xs), max(xs)
     x_span = x_hi - x_lo or 1.0
+    axis_label = f"x − x₀ (m)  [x₀ = {_fmt(x_origin)} m]" if (use_local and x_origin != 0.0) else "x (m)"
 
     W = 760
     left, right = 78, W - 28
@@ -1318,16 +1336,28 @@ def _render_planar_state_svg(state: dict) -> str:
     def sx(x: float) -> float:
         return left + (x - x_lo) / x_span * (right - left)
 
+    def plate_coord(p: dict) -> float:
+        return p["x_local_m"] if (use_local and "x_local_m" in p) else p["x_m"]
+
+    def layer_span(layer: dict) -> tuple[float, float]:
+        if use_local and "x_local_start_m" in layer and "x_local_end_m" in layer:
+            return layer["x_local_start_m"], layer["x_local_end_m"]
+        return layer["x_start_m"], layer["x_end_m"]
+
+    def disc_coord(disc: dict) -> float:
+        return disc["x_local_m"] if (use_local and "x_local_m" in disc) else disc["x_m"]
+
     # 1. Cross-section schematic SVG (height 125)
     schem_parts = [
         f'<svg viewBox="0 0 {W} 125" class="chart" role="img" aria-label="1D planar conductor and dielectric schematic">',
         f'<rect x="{left}" y="22" width="{right - left}" height="74" fill="#fbfcfe" stroke="#cbd6e2"/>',
-        f'<text x="{(left + sx(state["plates"][0]["x_m"])) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
-        f'<text x="{(sx(state["plates"][-1]["x_m"]) + right) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
+        f'<text x="{(left + sx(plate_coord(state["plates"][0]))) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
+        f'<text x="{(sx(plate_coord(state["plates"][-1])) + right) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
     ]
     for gap in state["gaps"]:
         for layer in gap["layers"]:
-            x0, x1 = sx(layer["x_start_m"]), sx(layer["x_end_m"])
+            lx0, lx1 = layer_span(layer)
+            x0, x1 = sx(lx0), sx(lx1)
             fill = _layer_fill(layer["relative_permittivity"])
             schem_parts.append(
                 f'<rect x="{x0:.2f}" y="22" width="{max(1.0, x1 - x0):.2f}" height="74" '
@@ -1339,10 +1369,10 @@ def _render_planar_state_svg(state: dict) -> str:
                     f'κ={_fmt(layer["relative_permittivity"])}</text>'
                 )
     for plate in state["plates"]:
-        px = sx(plate["x_m"])
+        px = sx(plate_coord(plate))
         schem_parts.append(f'<line x1="{px:.2f}" y1="16" x2="{px:.2f}" y2="102" stroke="#2c4459" stroke-width="4"/>')
         schem_parts.append(
-            f'<text x="{px:.1f}" y="13" text-anchor="middle" class="plate-lbl">{escape(plate["plate_id"])}</text>'
+            f'<text x="{px:.1f}" y="13" text-anchor="middle" class="plate-lbl">{escape(str(plate["plate_id"]))}</text>'
         )
         schem_parts.append(
             f'<text x="{px:.1f}" y="116" text-anchor="middle" class="muted">V={_fmt(plate["potential_v"])}V</text>'
@@ -1375,7 +1405,7 @@ def _render_planar_state_svg(state: dict) -> str:
             parts.append(f'<text x="{left - 7}" y="{py + 4:.2f}" text-anchor="end" class="muted">{_fmt(yv)}</text>')
         # Vertical guides at plates and dielectric interfaces
         for disc in prof["discontinuities"]:
-            px = sx(disc["x_m"])
+            px = sx(disc_coord(disc))
             stroke = "#4d6478" if disc["kind"] == "plate" else "#0d7c75"
             dash = "3,3" if disc["kind"] == "plate" else "5,3"
             parts.append(
@@ -1387,7 +1417,7 @@ def _render_planar_state_svg(state: dict) -> str:
             xv = x_lo + x_span * k / 4.0
             px = sx(xv)
             parts.append(f'<text x="{px:.2f}" y="{H - 18}" text-anchor="middle" class="muted">{_fmt(xv)}</text>')
-        parts.append(f'<text x="{(left + right) / 2:.1f}" y="{H - 3}" text-anchor="middle" class="lbl">x (m)</text>')
+        parts.append(f'<text x="{(left + right) / 2:.1f}" y="{H - 3}" text-anchor="middle" class="lbl">{escape(axis_label)}</text>')
         parts.append(f'<text x="{left + 4}" y="15" class="lbl">{escape(y_label)}</text>')
 
         if not segmented:
