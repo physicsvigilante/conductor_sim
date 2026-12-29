@@ -612,3 +612,106 @@ def test_m46_planar_view_equal_kappa_no_spurious_break_and_refusals():
         sample_planar_stack_view(prob, samples_per_layer=1)
     with pytest.raises(ValueError):
         render_planar_stack_html({"schema": "wrong"})
+
+
+def test_m46_sol_v1_reproducers():
+    from math import ulp
+    import copy
+
+    # 1. Near-wall grid node must not crash sample_spherical_conductor_sweep via region_at
+    b1 = sample_spherical_conductor_sweep(
+        [("Near wall", SphericalConductorProblem(0.1, Grounded()))],
+        plane=SliceSpec(x_range_m=(-0.2, 0.2), y_range_m=(-0.2, 0.2), resolution=9),
+        seeds=[],
+    )
+    assert b1["schema"] == "conductor_sim.visualization.v1"
+
+    # 2. Nearly parallel sources must produce strictly orthogonal default slice axes
+    b2 = sample_spherical_conductor_sweep(
+        [(
+            "Nearly parallel",
+            SphericalConductorProblem(
+                0.1,
+                Grounded(),
+                sources=(
+                    SphericalPointSource("a", 1e-9, (0.2, 0.2, 0.0)),
+                    SphericalPointSource("b", 1e-9, (0.21, 0.210000001, 0.0)),
+                ),
+            ),
+        )],
+        resolution=11,
+        seeds=[],
+    )
+    p2 = b2["frames"][0]["plane"]
+    assert abs(sum(a * b for a, b in zip(p2["u"], p2["v"]))) < 1e-12
+
+    # 3. Translated sphere density must match origin-centered density (local-coordinate separation)
+    x_shifted_src = 1000000.001000001
+    dx_exact = x_shifted_src - 1e6
+    sol_origin = solve_spherical_conductor(
+        SphericalConductorProblem(
+            0.001, Grounded(), center_m=(0.0, 0.0, 0.0),
+            sources=(SphericalPointSource("q", 1e-12, (dx_exact, 0.0, 0.0)),),
+        )
+    )
+    sol_shifted = solve_spherical_conductor(
+        SphericalConductorProblem(
+            0.001, Grounded(), center_m=(1e6, 0.0, 0.0),
+            sources=(SphericalPointSource("q", 1e-12, (x_shifted_src, 0.0, 0.0)),),
+        )
+    )
+    d_origin = sol_origin._outer_surface_density_direction((1.0, 0.0, 0.0))
+    d_shifted = sol_shifted._outer_surface_density_direction((1.0, 0.0, 0.0))
+    assert isclose(d_shifted, d_origin, rel_tol=1e-12)
+
+    # 4. Nanoscale off-slice cavity must NOT emit cavity profile or in-plane charge seeds
+    prob_nano = SphericalConductorProblem(
+        3e-9,
+        Grounded(),
+        cavities=(SphericalCavity("off", (0.0, 7e-11, 0.0), 3e-11),),
+        sources=(SphericalPointSource("q_off", 1e-12, (0.0, 7e-11, 0.0)),),
+        background_field=UniformBackgroundField((0.0, 0.0, 1.0)),
+    )
+    b4 = sample_spherical_conductor_sweep(
+        [("Nano off-slice", prob_nano)],
+        plane=SliceSpec(x_range_m=(-4.1e-9, 4.1e-9), y_range_m=(-4.1e-9, 4.1e-9), resolution=9),
+        seeds=[],
+    )
+    f4 = b4["frames"][0]
+    assert not f4["geometry"][0]["cavities"][0]["visible"]
+    assert [p["surface"] for p in f4["profiles"]] == ["outer"]
+
+    # 5. Ultra-thin translated planar gap must not crash sample_planar_stack_view
+    x0 = 1e6
+    x1 = x0 + 32.0 * ulp(x0)
+    p5 = PlanarStackProblem(
+        ("L", "R"), (x0, x1), 0.01,
+        (ConductorGroup(("L",), FixedPotential(0.0)), ConductorGroup(("R",), FixedPotential(1.0))),
+        d_left_c_per_m2=0.0, d_right_c_per_m2=0.0,
+    )
+    rec5 = sample_planar_stack_view(p5)
+    xs5 = rec5["states"][0]["profile"]["x_m"]
+    assert all(a <= b for a, b in zip(xs5, xs5[1:]))
+
+    # 6. Crafted non-integer gap_index / layer_index in planar HTML renderer must be rejected
+    bad = copy.deepcopy(rec5)
+    bad["states"][0]["gaps"][0]["gap_index"] = "<b>injected</b>"
+    with pytest.raises(ValueError, match="gap_index"):
+        render_planar_stack_html(bad)
+    bad2 = copy.deepcopy(rec5)
+    bad2["states"][0]["gaps"][0]["layers"][0]["layer_index"] = "<script>x</script>"
+    with pytest.raises(ValueError, match="layer_index"):
+        render_planar_stack_html(bad2)
+
+    # 7. Sign sanity on FixedNetCharge exterior background_j (matches corrected doc formula)
+    fe7 = force_energy(
+        solve_spherical_conductor(
+            SphericalConductorProblem(
+                0.1, FixedNetCharge(2e-9),
+                sources=(SphericalPointSource("q", 1e-9, (0.2, 0.0, 0.0)),),
+            )
+        )
+    )
+    expected_bg_j = (2e-9 * 1e-9) / (4.0 * pi * EPSILON_0 * 0.2)
+    assert isclose(fe7.energy.background_j, expected_bg_j, rel_tol=1e-12)
+    assert fe7.energy.background_j > 0.0

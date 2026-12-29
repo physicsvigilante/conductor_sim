@@ -96,21 +96,45 @@ def _coalesced_sites(sources) -> list[tuple[Vector3, float]]:
     return [(p, float(q)) for p, q in sorted(grouped.items()) if q != 0]
 
 
+def _cross(a: Vector3, b: Vector3) -> Vector3:
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
 def _choose_slice_axes(primary_vectors: list[Vector3], secondary_vectors: list[Vector3]) -> tuple[Vector3, Vector3]:
     """Choose orthonormal (u, v) containing the dominant primary and transverse features."""
     v_cand = max(primary_vectors, key=lambda vec: hypot(*vec), default=ORIGIN)
     v = unit(v_cand) if hypot(*v_cand) > 0 else (0.0, 0.0, 1.0)
-    transverse = [
-        tuple(vec[i] - dot(vec, v) * v[i] for i in range(3))
-        for vec in secondary_vectors
-    ]
-    u_cand = max(transverse, key=lambda vec: hypot(*vec), default=ORIGIN)
-    if hypot(*u_cand) > 1e-12 * max(1.0, hypot(*v_cand)):
-        u = unit(u_cand)
-    else:
-        ref = (1.0, 0.0, 0.0) if abs(v[0]) < 0.9 else (0.0, 1.0, 0.0)
-        u = unit(tuple(ref[i] - dot(ref, v) * v[i] for i in range(3)))
+    best_u: Vector3 | None = None
+    best_sin = 0.0
+    for vec in secondary_vectors:
+        norm_vec = hypot(*vec)
+        if norm_vec == 0.0:
+            continue
+        normal = _cross(v, vec)
+        sin_norm = hypot(*normal)
+        if sin_norm > 1e-12 * norm_vec and sin_norm > best_sin:
+            best_sin = sin_norm
+            best_u = _cross(normal, v)
+    if best_u is not None and hypot(*best_u) > 0.0:
+        u = unit(best_u)
+        u_orth = tuple(u[i] - dot(u, v) * v[i] for i in range(3))
+        if hypot(*u_orth) > 0.5:
+            u = unit(u_orth)
+            if abs(dot(u, v)) <= 1e-12:
+                return u, v
+    ref = (1.0, 0.0, 0.0) if abs(v[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u = unit(_cross(_cross(v, ref), v))
+    u = unit(tuple(u[i] - dot(u, v) * v[i] for i in range(3)))
     return u, v
+
+
+def _slice_plane_tol(plane: SliceSpec) -> float:
+    span = min(plane.x_range_m[1] - plane.x_range_m[0], plane.y_range_m[1] - plane.y_range_m[0])
+    return min(1e-10, 1e-9 * span)
 
 
 def _source_masks_for_spheres(
@@ -233,9 +257,10 @@ def _spherical_seed_pool(
     def valid(xy: tuple[float, float]) -> bool:
         return plane.contains(xy) and context.region(plane.world(xy)) == "vacuum"
 
+    plane_tol = _slice_plane_tol(plane)
     for index, (position, charge) in enumerate(sites):
         x, y, h = plane.project(position)
-        if abs(h) > 1e-10:
+        if abs(h) > plane_tol:
             continue
         radius = max((m.radius_m for m in context.masks if m.center_m == position), default=span * 0.002) * 1.4
         group = []
@@ -529,7 +554,12 @@ def sample_spherical_conductor_sweep(
         barriers = tuple(SphereBoundary(c, r, "surface") for c, r in surfaces)
 
         def _region_fn(point: Vector3, _sol=sol) -> str:
-            reg = _sol.region_at(point)
+            try:
+                reg = _sol.region_at(point)
+            except UnsupportedProblem as exc:
+                if str(exc) in _NEAR_GUARD_MESSAGES:
+                    return "surface"
+                raise
             if reg.kind in ("metal", "outer_wall", "cavity_wall"):
                 return "metal"
             return "vacuum"
@@ -624,7 +654,7 @@ def sample_spherical_conductor_sweep(
         # Great-circle density profiles for walls whose center lies in the slice plane
         angles = [pi * i / (profile_samples - 1) for i in range(profile_samples)]
         profiles = []
-        if abs(oh) <= 1e-10 * max(1.0, prob.outer_radius_m):
+        if outer_vis and abs(oh) <= min(1e-10, 1e-9 * prob.outer_radius_m):
             outer_vals = []
             for theta in angles:
                 direction = tuple(
@@ -643,7 +673,7 @@ def sample_spherical_conductor_sweep(
             })
         for cav in prob.cavities:
             _, _, ch = active_plane.project(cav.center_m)
-            if abs(ch) <= 1e-10 * max(1.0, cav.radius_m):
+            if outer_vis and abs(ch) < cav.radius_m and abs(ch) <= min(1e-10, 1e-9 * cav.radius_m):
                 cav_vals = []
                 for theta in angles:
                     direction = tuple(
@@ -724,15 +754,19 @@ def _spherical_stack_face_density(
     if face == "inner":
         r = cond.inner_radius_m
         if conductor_index == 0 and sol._cavity is not None and sol._cavity.sites:
-            point = tuple(prob.center_m[i] + r * direction[i] for i in range(3))
+            r_sq = Fraction(r) ** 2
             four_pi_a = 4.0 * pi * r
             terms = []
             for site in sol._cavity.sites:
-                d_f = site.distance_m
-                sep = hypot(*(point[i] - site.position_m[i] for i in range(3)))
+                radial_ex = tuple(
+                    Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
+                )
+                radial_f = tuple(float(x) for x in radial_ex)
+                sep = hypot(*(r * direction[i] - radial_f[i] for i in range(3)))
                 if sep == 0.0:
                     raise SingularField("surface density is singular at a wall source")
-                terms.append(-site.charge_c * (r - d_f) * (r + d_f) / (four_pi_a * sep**3))
+                a2_minus_d2 = float(r_sq - sum((x * x for x in radial_ex), Fraction()))
+                terms.append(-site.charge_c * a2_minus_d2 / (four_pi_a * sep**3))
             return fsum(terms)
         return cr.inner_surface_charge_c / (4.0 * pi * r * r)
 
@@ -742,15 +776,19 @@ def _spherical_stack_face_density(
         and not sol._exterior_sublayers
         and sol._exterior.sites
     ):
-        point = tuple(prob.center_m[i] + r * direction[i] for i in range(3))
+        r_sq = Fraction(r) ** 2
         four_pi_r = 4.0 * pi * r
         terms = [prob.permittivity_f_per_m * cr.potential_v / r]
         for site in sol._exterior.sites:
-            d_f = site.distance_m
-            sep = hypot(*(point[i] - site.position_m[i] for i in range(3)))
+            radial_ex = tuple(
+                Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
+            )
+            radial_f = tuple(float(x) for x in radial_ex)
+            sep = hypot(*(r * direction[i] - radial_f[i] for i in range(3)))
             if sep == 0.0:
                 raise SingularField("surface density is singular at a wall source")
-            terms.append(-site.charge_c * (d_f - r) * (d_f + r) / (four_pi_r * sep**3))
+            d2_minus_r2 = float(sum((x * x for x in radial_ex), Fraction()) - r_sq)
+            terms.append(-site.charge_c * d2_minus_r2 / (four_pi_r * sep**3))
         return fsum(terms)
     return cr.outer_surface_charge_c / (4.0 * pi * r * r)
 
@@ -954,30 +992,30 @@ def sample_spherical_stack_sweep(
 
         angles = [pi * i / (profile_samples - 1) for i in range(profile_samples)]
         profiles = []
-        max_r = prob.conductors[-1].outer_radius_m
-        if abs(ch) <= 1e-10 * max(1.0, max_r):
-            for idx, cond in enumerate(prob.conductors):
-                faces = ("outer",) if cond.inner_radius_m == 0.0 else ("inner", "outer")
-                for face in faces:
-                    vals = []
-                    for theta in angles:
-                        direction = tuple(
-                            cos(theta) * active_plane.v[i] + sin(theta) * active_plane.u[i]
-                            for i in range(3)
+        for idx, cond in enumerate(prob.conductors):
+            if not (abs(ch) < cond.outer_radius_m and abs(ch) <= min(1e-10, 1e-9 * cond.outer_radius_m)):
+                continue
+            faces = ("outer",) if cond.inner_radius_m == 0.0 else ("inner", "outer")
+            for face in faces:
+                vals = []
+                for theta in angles:
+                    direction = tuple(
+                        cos(theta) * active_plane.v[i] + sin(theta) * active_plane.u[i]
+                        for i in range(3)
+                    )
+                    try:
+                        vals.append(
+                            _finite(_spherical_stack_face_density(sol, idx, face, direction), "surface density")
                         )
-                        try:
-                            vals.append(
-                                _finite(_spherical_stack_face_density(sol, idx, face, direction), "surface density")
-                            )
-                        except SingularField:
-                            vals.append(None)
-                    profiles.append({
-                        "conductor": cond.conductor_id,
-                        "surface": face,
-                        "theta_rad": angles,
-                        "sigma_c_per_m2": vals,
-                        "method": density_method,
-                    })
+                    except SingularField:
+                        vals.append(None)
+                profiles.append({
+                    "conductor": cond.conductor_id,
+                    "surface": face,
+                    "theta_rad": angles,
+                    "sigma_c_per_m2": vals,
+                    "method": density_method,
+                })
 
         conductor_results = [asdict(c) for c in sol.conductor_results]
         frames.append(_sample_composable_frame(
@@ -1014,19 +1052,27 @@ def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer
     discontinuities: list[dict] = []
 
     def append_segment(x0: float, x1: float, n_pts: int, *, include_left: bool, include_right: bool, e_value: float):
+        e_clean = _finite(e_value, "planar electric field")
+        prev_x = None
         for k in range(n_pts):
             if k == 0 and not include_left:
                 continue
             if k == n_pts - 1 and not include_right:
                 continue
-            frac = k / (n_pts - 1)
-            x = x0 + (x1 - x0) * frac
+            if k == 0:
+                x = x0
+            elif k == n_pts - 1:
+                x = x1
+            else:
+                x = x0 + (x1 - x0) * (k / (n_pts - 1))
+                if not (x0 < x < x1):
+                    continue
+            if prev_x is not None and x <= prev_x:
+                continue
+            prev_x = x
             x_out.append(x)
             v_out.append(_finite(sol.potential_at(x), "planar potential"))
-            if 0 < k < n_pts - 1:
-                e_out.append(_finite(sol.electric_field_at(x), "planar electric field"))
-            else:
-                e_out.append(_finite(e_value, "planar electric field"))
+            e_out.append(e_clean)
 
     def append_break(bx: float, kind: str, text: str):
         x_out.append(bx)
@@ -1059,19 +1105,24 @@ def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer
                 "electric_field_v_per_m": e_val,
                 "polarization_c_per_m2": p_val,
             })
-            # Sample sublayer with open endpoints at discontinuities, and explicit end values inside
-            # so SVG lines draw right up to the plate / kappa boundary without bridging across it.
+            # Sample sublayer with strictly monotone coordinates and exact piecewise-constant E
+            # so SVG lines draw cleanly up to plate / kappa boundaries without bridging across them.
+            e_clean = _finite(e_val, "planar electric field")
             x_out.append(lo)
             v_out.append(_finite(sol.potential_at(lo), "planar potential"))
-            e_out.append(_finite(e_val, "planar electric field"))
+            e_out.append(e_clean)
+            prev_x = lo
             for k in range(1, samples_per_layer - 1):
                 x = lo + (hi - lo) * k / (samples_per_layer - 1)
+                if not (prev_x < x < hi):
+                    continue
+                prev_x = x
                 x_out.append(x)
                 v_out.append(_finite(sol.potential_at(x), "planar potential"))
-                e_out.append(_finite(sol.electric_field_at(x), "planar electric field"))
+                e_out.append(e_clean)
             x_out.append(hi)
             v_out.append(_finite(sol.potential_at(hi), "planar potential"))
-            e_out.append(_finite(e_val, "planar electric field"))
+            e_out.append(e_clean)
 
             if idx + 1 < len(sublayers):
                 next_kappa = float(sublayers[idx + 1][2])
@@ -1224,7 +1275,11 @@ def sample_planar_stack_view(
 def _fmt(val: float | None, *, scale: float = 1.0) -> str:
     if val is None:
         return "n/a"
-    v = val * scale
+    if type(val) not in (int, float) or not isfinite(val):
+        raise ValueError(f"expected finite numeric value, got {val!r}")
+    v = float(val) * scale
+    if not isfinite(v):
+        raise ValueError(f"scaled numeric value is nonfinite: {v!r}")
     if abs(v) < 1e-300:
         return "0"
     return f"{v:.4g}"
@@ -1413,16 +1468,22 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
             f"<td>{_fmt(p['right_sigma_c_per_m2'], scale=1e9)}</td></tr>"
             for p in state["plates"]
         )
-        layer_rows = "".join(
-            f"<tr><td>{g['gap_index']}</td><td>{l['layer_index']}</td>"
-            f"<td>[{_fmt(l['x_start_m'])}, {_fmt(l['x_end_m'])}]</td>"
-            f"<td>{_fmt(l['relative_permittivity'])}</td>"
-            f"<td>{_fmt(l['displacement_c_per_m2'], scale=1e9)}</td>"
-            f"<td>{_fmt(l['electric_field_v_per_m'])}</td>"
-            f"<td>{_fmt(l['polarization_c_per_m2'], scale=1e9)}</td></tr>"
-            for g in state["gaps"]
-            for l in g["layers"]
-        )
+        layer_rows_list = []
+        for g in state["gaps"]:
+            if not _is_int(g["gap_index"]):
+                raise ValueError("gap_index must be an integer")
+            for l in g["layers"]:
+                if not _is_int(l["layer_index"]):
+                    raise ValueError("layer_index must be an integer")
+                layer_rows_list.append(
+                    f"<tr><td>{escape(str(g['gap_index']))}</td><td>{escape(str(l['layer_index']))}</td>"
+                    f"<td>[{_fmt(l['x_start_m'])}, {_fmt(l['x_end_m'])}]</td>"
+                    f"<td>{_fmt(l['relative_permittivity'])}</td>"
+                    f"<td>{_fmt(l['displacement_c_per_m2'], scale=1e9)}</td>"
+                    f"<td>{_fmt(l['electric_field_v_per_m'])}</td>"
+                    f"<td>{_fmt(l['polarization_c_per_m2'], scale=1e9)}</td></tr>"
+                )
+        layer_rows = "".join(layer_rows_list)
         iface_section = ""
         if state["dielectric_interfaces"]:
             iface_rows = "".join(

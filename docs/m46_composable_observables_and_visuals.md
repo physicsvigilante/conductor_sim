@@ -10,7 +10,7 @@ M46 bridges the composable M42a–M44 electrostatic core (`SphericalConductorSol
 - Preserves Faraday shielding between sealed cavities and the exterior: moving an interior charge changes only its own cavity's induced force/energy while leaving other cavities and exterior charges unchanged.
 - Includes the exact `FixedNetCharge(Q)` outer-surface cross-coupling:
   $$U_{\text{ind,outer}} = \frac{(Q_{\text{cav}} + S_{\text{ext}})^2}{2 C_0}, \qquad U_{\text{bg,outer}} = \frac{Q (Q_{\text{cav}} + S_{\text{ext}})}{C_0}, \qquad C_0 = 4\pi\varepsilon R,$$
-  where $Q_{\text{cav}}$ is the sum of all interior cavity charges and $S_{\text{ext}} = -\sum_{j\in\text{ext}} q_j R/d_j$ is the total exterior Kelvin image charge.
+  where $Q_{\text{cav}}$ is the sum of all interior cavity charges and $S_{\text{ext}} = \sum_{j\in\text{ext}} q_j R/d_j$ is the uniform compensating charge on the outer surface (equal to minus the sum of the exterior Kelvin image charges).
 - Explicitly refuses M44 (`background_field is not None`) with `UnsupportedProblem`, because point-charge interaction energy in an unbounded affine background field is not a zero-at-infinity configuration energy.
 
 ## 2. Offline 2D spherical visualization (`conductor_sim.visualization.v1`)

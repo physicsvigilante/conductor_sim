@@ -509,6 +509,7 @@ class SphericalConductorSolution:
         unit = (raw[0] / norm, raw[1] / norm, raw[2] / norm)
         kernel = self._kernels[_EXTERIOR]
         r_f = float(kernel.radius_m)
+        r_sq = kernel.radius_m * kernel.radius_m
         eps_f = self.problem.permittivity_f_per_m
         rel_v = self._relative_voltage.rounded("relative voltage")
         e0 = tuple(float(e) for e in self._field)
@@ -516,14 +517,13 @@ class SphericalConductorSolution:
             eps_f * rel_v / r_f,
             3.0 * eps_f * fsum(e0[i] * unit[i] for i in range(3)),
         ]
-        point = tuple(kernel.center_m[i] + r_f * unit[i] for i in range(3))
         four_pi_r = 4.0 * pi * r_f
         for site in kernel.sites:
-            d_f = hypot(*(float(x) for x in site.radial_m))
-            sep = hypot(*(point[i] - site.position_m[i] for i in range(3)))
+            sep = hypot(*(float(kernel.radius_m * Fraction(unit[i]) - site.radial_m[i]) for i in range(3)))
             if sep == 0.0:
                 raise SingularField("surface density is singular at a wall source")
-            terms.append(-float(site.charge_c) * (d_f - r_f) * (d_f + r_f) / (four_pi_r * sep**3))
+            d2_minus_r2 = float(site.distance_sq - r_sq)
+            terms.append(-float(site.charge_c) * d2_minus_r2 / (four_pi_r * sep**3))
         return _sum_finite(terms)
 
     def _cavity_surface_density_direction(self, cavity_id: str, direction: Vector3) -> float:
@@ -538,15 +538,15 @@ class SphericalConductorSolution:
             raise UnsupportedProblem("surface direction must be nonzero")
         unit = (raw[0] / norm, raw[1] / norm, raw[2] / norm)
         a_f = float(kernel.radius_m)
-        point = tuple(kernel.center_m[i] + a_f * unit[i] for i in range(3))
+        a_sq = kernel.radius_m * kernel.radius_m
         four_pi_a = 4.0 * pi * a_f
         terms = []
         for site in kernel.sites:
-            d_f = hypot(*(float(x) for x in site.radial_m))
-            sep = hypot(*(point[i] - site.position_m[i] for i in range(3)))
+            sep = hypot(*(float(kernel.radius_m * Fraction(unit[i]) - site.radial_m[i]) for i in range(3)))
             if sep == 0.0:
                 raise SingularField("surface density is singular at a wall source")
-            terms.append(-float(site.charge_c) * (a_f - d_f) * (a_f + d_f) / (four_pi_a * sep**3))
+            a2_minus_d2 = float(a_sq - site.distance_sq)
+            terms.append(-float(site.charge_c) * a2_minus_d2 / (four_pi_a * sep**3))
         return _sum_finite(terms)
 
     def outer_wall_electric_field_at(self, point_m: Vector3) -> Vector3:
