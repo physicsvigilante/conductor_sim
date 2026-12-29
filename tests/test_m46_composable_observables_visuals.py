@@ -828,3 +828,15 @@ def test_m46_sol_v2_reproducers():
     assert "[0, 5e-07]" in html_um
     assert "[5e-07, 1e-06]" in html_um
     assert "<th>x − x₀ (m)</th>" in html_um
+
+    # 6. Sol v4: older v1 record lacking dielectric_interfaces[*].x_local_m still renders local interface coords
+    import copy
+    rec_v3_shape = copy.deepcopy(rec_um)
+    for d in rec_v3_shape["states"][0]["dielectric_interfaces"]:
+        d.pop("x_local_m", None)
+    html_v3_shape = render_planar_stack_html(rec_v3_shape, title="Older v1 shape")
+    iface_part = html_v3_shape.split("Bound Dielectric Interface Charges")[1].split("</table>")[0]
+    assert "0.1235" not in iface_part
+    assert "<td>0</td>" in iface_part
+    assert "<td>5e-07</td>" in iface_part
+    assert "<td>1e-06</td>" in iface_part

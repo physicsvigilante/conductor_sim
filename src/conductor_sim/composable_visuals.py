@@ -1515,28 +1515,46 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
 
     for state in record["states"]:
         svgs = _render_planar_state_svg(state)
-        x_origin = float(state.get("x_origin_m", 0.0))
+        raw_origin = state.get("x_origin_m", 0.0)
+        if type(raw_origin) not in (int, float) or not isfinite(raw_origin):
+            raise ValueError(f"expected finite numeric x_origin_m, got {raw_origin!r}")
+        x_origin = float(raw_origin)
         shifted = "x_local_m" in state.get("profile", {}) and x_origin != 0.0
         coord_col = "x − x₀ (m)" if shifted else "x (m)"
         span_col = "Span x − x₀ (m)" if shifted else "Span (m)"
         origin_meta = f" · Origin x₀ = {_fmt_exact(x_origin)} m" if shifted else ""
+
+        def _local_fallback(val: float) -> float:
+            if type(val) not in (int, float) or not isfinite(val):
+                raise ValueError(f"expected finite numeric value, got {val!r}")
+            return float(Fraction(val) - Fraction(x_origin)) if shifted else float(val)
+
         plate_rows = "".join(
             f"<tr><td>{escape(str(p['plate_id']))}</td>"
-            f"<td>{_fmt(p['x_local_m'] if (shifted and 'x_local_m' in p) else p['x_m'])}</td>"
+            f"<td>{_fmt(p['x_local_m'] if (shifted and 'x_local_m' in p) else _local_fallback(p['x_m']))}</td>"
             f"<td>{_fmt(p['potential_v'])}</td><td>{_fmt(p['net_charge_c'], scale=1e9)}</td>"
             f"<td>{_fmt(p['left_sigma_c_per_m2'], scale=1e9)}</td>"
             f"<td>{_fmt(p['right_sigma_c_per_m2'], scale=1e9)}</td></tr>"
             for p in state["plates"]
         )
         layer_rows_list = []
+        derived_iface_locals: list[float] = []
+        derived_ok = True
         for g in state["gaps"]:
             if not _is_int(g["gap_index"]):
                 raise ValueError("gap_index must be an integer")
-            for l in g["layers"]:
+            layers = g["layers"]
+            if layers and "x_local_start_m" in layers[0] and all("x_local_end_m" in l for l in layers):
+                derived_iface_locals.append(layers[0]["x_local_start_m"])
+                for l in layers:
+                    derived_iface_locals.append(l["x_local_end_m"])
+            else:
+                derived_ok = False
+            for l in layers:
                 if not _is_int(l["layer_index"]):
                     raise ValueError("layer_index must be an integer")
-                s0 = l["x_local_start_m"] if (shifted and "x_local_start_m" in l) else l["x_start_m"]
-                s1 = l["x_local_end_m"] if (shifted and "x_local_end_m" in l) else l["x_end_m"]
+                s0 = l["x_local_start_m"] if (shifted and "x_local_start_m" in l) else _local_fallback(l["x_start_m"])
+                s1 = l["x_local_end_m"] if (shifted and "x_local_end_m" in l) else _local_fallback(l["x_end_m"])
                 layer_rows_list.append(
                     f"<tr><td>{escape(str(g['gap_index']))}</td><td>{escape(str(l['layer_index']))}</td>"
                     f"<td>[{_fmt(s0)}, {_fmt(s1)}]</td>"
@@ -1548,13 +1566,14 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
         layer_rows = "".join(layer_rows_list)
         iface_section = ""
         if state["dielectric_interfaces"]:
+            use_derived = shifted and derived_ok and len(derived_iface_locals) == len(state["dielectric_interfaces"])
             iface_rows = "".join(
                 f"<tr><td>{escape(str(d['kind']))}</td>"
-                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else d['coordinate_m'])}</td>"
+                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else (derived_iface_locals[idx] if use_derived else _local_fallback(d['coordinate_m'])))}</td>"
                 f"<td>{_fmt(d['left_kappa'])} → {_fmt(d['right_kappa'])}</td>"
                 f"<td>{_fmt(d['sigma_bound_c_per_m2'], scale=1e9)}</td>"
                 f"<td>{_fmt(d['total_bound_charge_c'], scale=1e9)}</td></tr>"
-                for d in state["dielectric_interfaces"]
+                for idx, d in enumerate(state["dielectric_interfaces"])
             )
             iface_section = f"""
   <h3>Bound Dielectric Interface Charges</h3>
