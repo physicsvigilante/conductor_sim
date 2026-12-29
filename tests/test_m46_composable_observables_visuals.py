@@ -808,3 +808,23 @@ def test_m46_sol_v2_reproducers():
     assert isclose(st["profile"]["potential_v"][idx_mid], 2.0, rel_tol=1e-12)
     html_ulp = render_planar_stack_html(rec_ulp, title="Translated 1-ULP gap")
     assert "x − x₀ (m)" in html_ulp
+
+    # 5. Sol v3: translated 1 um gap starting at 0.123456789 m prints full-precision origin and local table spans
+    x_orig = 0.123456789
+    x_end = x_orig + 1e-6
+    half_gap = (x_end - x_orig) / 2.0
+    p_um = PlanarStackProblem(
+        ("P0", "P1"),
+        (x_orig, x_end),
+        0.01,
+        (ConductorGroup(("P0",), Grounded()), ConductorGroup(("P1",), FixedPotential(10.0))),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        gap_layers=((DielectricLayer(half_gap, 2.0), DielectricLayer(half_gap, 4.0)),),
+    )
+    rec_um = sample_planar_stack_view(p_um, samples_per_layer=5)
+    html_um = render_planar_stack_html(rec_um, title="Translated 1 um gap")
+    assert "0.123456789 m" in html_um
+    assert "[0, 5e-07]" in html_um
+    assert "[5e-07, 1e-06]" in html_um
+    assert "<th>x − x₀ (m)</th>" in html_um

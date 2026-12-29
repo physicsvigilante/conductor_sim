@@ -1170,6 +1170,24 @@ def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer
     if prob.gap_layers is not None:
         notes.append("Layered linear isotropic dielectrics: D is uniform per gap; E_x = D/(ε0 κ) jumps across κ boundaries.")
 
+    iface_local_coords: list[float] = []
+    for g in range(len(positions) - 1):
+        sublayers = sol._gap_sublayers[g]
+        if prob.gap_layers is not None:
+            iface_local_coords.append(_finite(float(sublayers[0][0] - x_origin_f), "interface local x"))
+            for idx in range(len(sublayers) - 1):
+                iface_local_coords.append(_finite(float(sublayers[idx][1] - x_origin_f), "interface local x"))
+            iface_local_coords.append(_finite(float(sublayers[-1][1] - x_origin_f), "interface local x"))
+
+    dielectric_interfaces = []
+    for i, d in enumerate(sol.dielectric_interfaces):
+        row = asdict(d)
+        if i < len(iface_local_coords):
+            row["x_local_m"] = iface_local_coords[i]
+        else:
+            row["x_local_m"] = _finite(float(Fraction(d.coordinate_m) - x_origin_f), "interface local x")
+        dielectric_interfaces.append(row)
+
     return {
         "label": label,
         "area_m2": prob.area_m2,
@@ -1180,7 +1198,7 @@ def _sample_planar_state(label: str, sol: PlanarStackSolution, samples_per_layer
         "x_origin_m": x_origin_m,
         "plates": plates,
         "gaps": gaps_summary,
-        "dielectric_interfaces": [asdict(d) for d in sol.dielectric_interfaces],
+        "dielectric_interfaces": dielectric_interfaces,
         "profile": {
             "x_m": x_out,
             "x_local_m": x_local_out,
@@ -1319,6 +1337,12 @@ def _layer_fill(kappa: float) -> str:
     return palette[idx]
 
 
+def _fmt_exact(val: float) -> str:
+    if type(val) not in (int, float) or not isfinite(val):
+        raise ValueError(f"expected finite numeric value, got {val!r}")
+    return repr(float(val))
+
+
 def _render_planar_state_svg(state: dict) -> str:
     prof = state["profile"]
     x_origin = float(state.get("x_origin_m", 0.0))
@@ -1328,7 +1352,7 @@ def _render_planar_state_svg(state: dict) -> str:
     es = prof["electric_field_v_per_m"]
     x_lo, x_hi = min(xs), max(xs)
     x_span = x_hi - x_lo or 1.0
-    axis_label = f"x − x₀ (m)  [x₀ = {_fmt(x_origin)} m]" if (use_local and x_origin != 0.0) else "x (m)"
+    axis_label = f"x − x₀ (m)  [x₀ = {_fmt_exact(x_origin)} m]" if (use_local and x_origin != 0.0) else "x (m)"
 
     W = 760
     left, right = 78, W - 28
@@ -1491,8 +1515,14 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
 
     for state in record["states"]:
         svgs = _render_planar_state_svg(state)
+        x_origin = float(state.get("x_origin_m", 0.0))
+        shifted = "x_local_m" in state.get("profile", {}) and x_origin != 0.0
+        coord_col = "x − x₀ (m)" if shifted else "x (m)"
+        span_col = "Span x − x₀ (m)" if shifted else "Span (m)"
+        origin_meta = f" · Origin x₀ = {_fmt_exact(x_origin)} m" if shifted else ""
         plate_rows = "".join(
-            f"<tr><td>{escape(p['plate_id'])}</td><td>{_fmt(p['x_m'])}</td>"
+            f"<tr><td>{escape(str(p['plate_id']))}</td>"
+            f"<td>{_fmt(p['x_local_m'] if (shifted and 'x_local_m' in p) else p['x_m'])}</td>"
             f"<td>{_fmt(p['potential_v'])}</td><td>{_fmt(p['net_charge_c'], scale=1e9)}</td>"
             f"<td>{_fmt(p['left_sigma_c_per_m2'], scale=1e9)}</td>"
             f"<td>{_fmt(p['right_sigma_c_per_m2'], scale=1e9)}</td></tr>"
@@ -1505,9 +1535,11 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
             for l in g["layers"]:
                 if not _is_int(l["layer_index"]):
                     raise ValueError("layer_index must be an integer")
+                s0 = l["x_local_start_m"] if (shifted and "x_local_start_m" in l) else l["x_start_m"]
+                s1 = l["x_local_end_m"] if (shifted and "x_local_end_m" in l) else l["x_end_m"]
                 layer_rows_list.append(
                     f"<tr><td>{escape(str(g['gap_index']))}</td><td>{escape(str(l['layer_index']))}</td>"
-                    f"<td>[{_fmt(l['x_start_m'])}, {_fmt(l['x_end_m'])}]</td>"
+                    f"<td>[{_fmt(s0)}, {_fmt(s1)}]</td>"
                     f"<td>{_fmt(l['relative_permittivity'])}</td>"
                     f"<td>{_fmt(l['displacement_c_per_m2'], scale=1e9)}</td>"
                     f"<td>{_fmt(l['electric_field_v_per_m'])}</td>"
@@ -1517,7 +1549,8 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
         iface_section = ""
         if state["dielectric_interfaces"]:
             iface_rows = "".join(
-                f"<tr><td>{escape(d['kind'])}</td><td>{_fmt(d['coordinate_m'])}</td>"
+                f"<tr><td>{escape(str(d['kind']))}</td>"
+                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else d['coordinate_m'])}</td>"
                 f"<td>{_fmt(d['left_kappa'])} → {_fmt(d['right_kappa'])}</td>"
                 f"<td>{_fmt(d['sigma_bound_c_per_m2'], scale=1e9)}</td>"
                 f"<td>{_fmt(d['total_bound_charge_c'], scale=1e9)}</td></tr>"
@@ -1526,23 +1559,23 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
             iface_section = f"""
   <h3>Bound Dielectric Interface Charges</h3>
   <table>
-    <thead><tr><th>Boundary</th><th>x (m)</th><th>κ_L → κ_R</th><th>σ_b (nC/m²)</th><th>Q_b (nC)</th></tr></thead>
+    <thead><tr><th>Boundary</th><th>{coord_col}</th><th>κ_L → κ_R</th><th>σ_b (nC/m²)</th><th>Q_b (nC)</th></tr></thead>
     <tbody>{iface_rows}</tbody>
   </table>"""
-        notes_html = "".join(f"<li>{escape(n)}</li>" for n in state["notes"])
+        notes_html = "".join(f"<li>{escape(str(n))}</li>" for n in state["notes"])
         sections.append(f"""
 <section class="card">
-  <h2>{escape(state['label'])}</h2>
-  <p class="meta">Area A = {_fmt(state['area_m2'])} m² · Field energy U = {_fmt(state['field_energy_j'])} J · Exterior D = 0 C/m²</p>
+  <h2>{escape(str(state['label']))}</h2>
+  <p class="meta">Area A = {_fmt(state['area_m2'])} m² · Field energy U = {_fmt(state['field_energy_j'])} J · Exterior D = 0 C/m²{origin_meta}</p>
   {svgs}
   <h3>Plates (Free Charges)</h3>
   <table>
-    <thead><tr><th>Plate</th><th>x (m)</th><th>V (V)</th><th>Q_net (nC)</th><th>σ_left (nC/m²)</th><th>σ_right (nC/m²)</th></tr></thead>
+    <thead><tr><th>Plate</th><th>{coord_col}</th><th>V (V)</th><th>Q_net (nC)</th><th>σ_left (nC/m²)</th><th>σ_right (nC/m²)</th></tr></thead>
     <tbody>{plate_rows}</tbody>
   </table>
   <h3>Gap &amp; Dielectric Sub-Layers</h3>
   <table>
-    <thead><tr><th>Gap</th><th>Layer</th><th>Span (m)</th><th>κ</th><th>D (nC/m²)</th><th>E_x (V/m)</th><th>P (nC/m²)</th></tr></thead>
+    <thead><tr><th>Gap</th><th>Layer</th><th>{span_col}</th><th>κ</th><th>D (nC/m²)</th><th>E_x (V/m)</th><th>P (nC/m²)</th></tr></thead>
     <tbody>{layer_rows}</tbody>
   </table>
   {iface_section}
