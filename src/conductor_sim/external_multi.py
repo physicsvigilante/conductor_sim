@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from math import acos, cos, fsum, hypot, isclose, isfinite, pi, sin, sqrt
 from typing import Literal
 
+from .external_sphere import _sphere_strictly_outside
 from .model import (ElectrostaticProblem, FixedNetCharge, Grounded, PointCharge,
                     SolidSphere, Vector3, _position)
 from .solver import ConductorResult, SingularField, UnsupportedProblem
@@ -60,6 +61,67 @@ def active_external_sites(problem: ElectrostaticProblem) -> tuple[PointCharge, .
     return tuple(site for site in sites if site.charge_c != 0)
 
 
+def _multi_conductor_potential_v(
+    sphere: SolidSphere,
+    sites: tuple[PointCharge, ...],
+    permittivity_f_per_m: float,
+) -> float:
+    """Overflow/underflow- and cancellation-safe conductor potential (Q/a + sum(q_j/d_j))/(4*pi*eps)."""
+    if isinstance(sphere.constraint, Grounded):
+        return 0.0
+    from math import frexp
+    from .observables import _scaled_ratio_parts, _sum_scaled_ratios
+    four_pi = 4.0 * pi
+    Q = sphere.constraint.charge_c
+    parts = [_scaled_ratio_parts((Q,), (four_pi, permittivity_f_per_m, sphere.radius_m))]
+    for site in sites:
+        d = norm(difference(site.position_m, sphere.center_m))
+        parts.append(_scaled_ratio_parts((site.charge_c,), (four_pi, permittivity_f_per_m, d)))
+    val = _sum_scaled_ratios(parts)
+    nonzero = [(m, e) for m, e in parts if m != 0.0]
+    if len(nonzero) >= 2 and (not isfinite(val) or val == 0.0 or frexp(abs(val))[1] < max(e for _, e in nonzero) - 10):
+        from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+        from fractions import Fraction
+        from .observables import _PI_120, _sphere_geom_spread_digits
+
+        def _fdec(v: Fraction) -> Decimal:
+            return Decimal(v.numerator) / Decimal(v.denominator)
+
+        c = tuple(Fraction(x) for x in sphere.center_m)
+        d2s = [sum((Fraction(site.position_m[i]) - c[i]) ** 2 for i in range(3)) for site in sites]
+        max_digits = 5000
+        geom_spread = _sphere_geom_spread_digits(sphere, sites)
+        zero_req_base = min(max_digits, max(480, 4 * geom_spread + 120))
+        digits = min(max_digits, max(120, 2 * geom_spread + 80))
+        while True:
+            ctx = Context(prec=digits, rounding=ROUND_HALF_EVEN, Emax=999999999, Emin=-999999999, traps=[], flags=[])
+            with localcontext(ctx):
+                dk = Decimal(1) / (Decimal(4) * Decimal(_PI_120) * Decimal.from_float(permittivity_f_per_m))
+                terms = [dk * Decimal.from_float(Q) / Decimal.from_float(sphere.radius_m)]
+                for site, d2 in zip(sites, d2s):
+                    terms.append(dk * Decimal.from_float(site.charge_c) / _fdec(d2).sqrt())
+                nz = [abs(t) for t in terms if t != 0]
+                if not nz:
+                    return 0.0
+                max_t, min_t = max(nz), min(nz)
+                span_need = (max_t.adjusted() - min_t.adjusted() + 80) if len(nz) >= 2 else 0
+                if span_need > digits and digits < max_digits:
+                    digits = min(max_digits, max(2 * digits, span_need))
+                    continue
+                tot = sum(terms, Decimal(0))
+                if tot == 0:
+                    req = max(zero_req_base, span_need)
+                    if digits >= req or digits >= max_digits:
+                        return 0.0
+                    digits = min(max_digits, max(req, 2 * digits))
+                    continue
+                lost = max(0, max_t.adjusted() - tot.adjusted())
+                if digits - lost >= 40 or digits >= max_digits:
+                    return float(tot)
+                digits = min(max_digits, max(2 * digits, lost + 80))
+    return val
+
+
 def external_sphere_supported(problem: ElectrostaticProblem, *, min_components: int = 2) -> bool:
     if len(problem.conductors) != 1 or len(problem.charges) < min_components:
         return False
@@ -68,18 +130,19 @@ def external_sphere_supported(problem: ElectrostaticProblem, *, min_components: 
             and isinstance(sphere.constraint, (Grounded, FixedNetCharge))):
         return False
     if any(not isfinite(norm(difference(q.position_m, sphere.center_m)))
-           or norm(difference(q.position_m, sphere.center_m)) <= sphere.radius_m
+           or not _sphere_strictly_outside(q.position_m, sphere.center_m, sphere.radius_m)
            for q in problem.charges):
         return False
     try:
+        from .observables import _scaled_ratio_product
         sites = active_external_sites(problem)
-        images_total = fsum(-p.charge_c*(sphere.radius_m /
-                                         norm(difference(p.position_m, sphere.center_m)))
+        images_total = fsum(_scaled_ratio_product((-p.charge_c, sphere.radius_m),
+                                                  (norm(difference(p.position_m, sphere.center_m)),))
                             for p in sites)
         Q = (0.0 if isinstance(sphere.constraint, Grounded)
              else sphere.constraint.charge_c)
         central = 0.0 if isinstance(sphere.constraint, Grounded) else Q-images_total
-        potential = (central/sphere.radius_m)/(4*pi*problem.permittivity_f_per_m)
+        potential = _multi_conductor_potential_v(sphere, sites, problem.permittivity_f_per_m)
         return (0 < len(sites) <= 32 and isfinite(images_total)
                 and isfinite(central) and isfinite(potential))
     except (ValueError, OverflowError, ZeroDivisionError, UnsupportedProblem):
@@ -100,14 +163,17 @@ class ExternalMultiSphereSolution:
 
     @property
     def image_sources(self) -> tuple[PointCharge, ...]:
+        from .observables import _scaled_ratio_product
         a = self.sphere.radius_m
         center = self.sphere.center_m
         images = []
         for site in self.sites:
             delta = difference(site.position_m, center)
             d = norm(delta)
-            images.append(PointCharge(-site.charge_c*(a/d),
-                                      tuple(center[i] + a*(a/d)*(delta[i]/d) for i in range(3))))
+            images.append(PointCharge(
+                _scaled_ratio_product((-site.charge_c, a), (d,)),
+                tuple(center[i] + _scaled_ratio_product((a, a, delta[i]), (d, d)) for i in range(3)),
+            ))
         return tuple(images)
 
     @property
@@ -120,44 +186,265 @@ class ExternalMultiSphereSolution:
     def conductor_potential_v(self) -> float:
         return self.conductor_results[0].potential_v
 
+    def _multi_exact_eval(self, pt: Vector3, *, want_field: bool):
+        """Trap-isolated adaptive-precision Kelvin superposition for multi-source exterior sphere."""
+        from decimal import Context, Decimal, ROUND_HALF_EVEN, localcontext
+        from fractions import Fraction
+        from .observables import _PI_120
+
+        def _fdec(val: Fraction) -> Decimal:
+            return Decimal(val.numerator) / Decimal(val.denominator)
+
+        a = Fraction(self.sphere.radius_m)
+        a2 = a * a
+        c = tuple(Fraction(x) for x in self.sphere.center_m)
+        p = tuple(Fraction(x) for x in pt)
+        r_p = tuple(p[i] - c[i] for i in range(3))
+        rp2 = sum(x * x for x in r_p)
+        fixed = isinstance(self.sphere.constraint, FixedNetCharge)
+        Q_val = self.sphere.constraint.charge_c if fixed else 0.0
+        def _frac_dec_exp(val: Fraction) -> int:
+            return ((abs(val.numerator).bit_length() - val.denominator.bit_length()) * 30103) // 100000
+
+        geom_exps = [_frac_dec_exp(a)]
+        for val in (*c, *p, *r_p):
+            if val != 0:
+                geom_exps.append(_frac_dec_exp(val))
+        site_data = []
+        for site in self.sites:
+            s = tuple(Fraction(x) for x in site.position_m)
+            r_src = tuple(s[i] - c[i] for i in range(3))
+            d2 = sum(x * x for x in r_src)
+            v_dir = tuple(p[i] - s[i] for i in range(3))
+            dist2 = sum(x * x for x in v_dir)
+            v_ref = tuple(r_p[i] - (a2 / d2) * r_src[i] for i in range(3))
+            r_img2 = sum(x * x for x in v_ref)
+            for val in (*s, *r_src, *v_dir):
+                if val != 0:
+                    geom_exps.append(_frac_dec_exp(val))
+            site_data.append((site.charge_c, d2, v_dir, dist2, v_ref, r_img2))
+
+        max_digits = 5000
+        geom_spread = (max(geom_exps) - min(geom_exps) + 20) if len(geom_exps) >= 2 else 0
+        zero_req = min(max_digits, max(480, 4 * geom_spread + 120))
+        digits = 120
+        while True:
+            ctx = Context(prec=digits, rounding=ROUND_HALF_EVEN, Emax=999999999, Emin=-999999999, traps=[], flags=[])
+            with localcontext(ctx):
+                dk = Decimal(1) / (Decimal(4) * Decimal(_PI_120) * Decimal.from_float(self.permittivity_f_per_m))
+                da = Decimal.from_float(self.sphere.radius_m)
+                r_p_norm = _fdec(rp2).sqrt()
+                q_imgs = []
+                d_srcs = []
+                dists = []
+                r_imgs = []
+                for qc, d2, _, dist2, _, r_img2 in site_data:
+                    d_src = _fdec(d2).sqrt()
+                    d_srcs.append(d_src)
+                    dists.append(_fdec(dist2).sqrt())
+                    r_imgs.append(_fdec(r_img2).sqrt())
+                    q_imgs.append(-Decimal.from_float(qc) * da / d_src)
+                q_center = (Decimal.from_float(Q_val) - sum(q_imgs, Decimal(0))) if fixed else Decimal(0)
+                if not want_field:
+                    terms = []
+                    for idx, (qc, d2, _, _, _, _) in enumerate(site_data):
+                        dq = Decimal.from_float(qc)
+                        terms.append(
+                            dq * _fdec((d2 - a2) * (rp2 - a2)) / (
+                                d_srcs[idx] * dists[idx] * r_imgs[idx] * (d_srcs[idx] * r_imgs[idx] + da * dists[idx])
+                            )
+                        )
+                    if fixed:
+                        if Q_val != 0.0:
+                            terms.append(Decimal.from_float(Q_val) / r_p_norm)
+                        for qi in q_imgs:
+                            terms.append(-qi / r_p_norm)
+                    nz = [abs(t) for t in terms if t != 0]
+                    if not nz:
+                        return 0.0
+                    max_t, min_t = max(nz), min(nz)
+                    span_need = (max_t.adjusted() - min_t.adjusted() + 80) if len(nz) >= 2 else 0
+                    if span_need > digits and digits < max_digits:
+                        digits = min(max_digits, max(2 * digits, span_need))
+                        continue
+                    total = sum(terms, Decimal(0))
+                    if total == 0:
+                        req = max(zero_req, span_need)
+                        if digits >= req or digits >= max_digits:
+                            return 0.0
+                        digits = min(max_digits, max(req, 2 * digits))
+                        continue
+                    lost = max(0, max_t.adjusted() - total.adjusted())
+                    if digits - lost >= 40 or digits >= max_digits:
+                        return float(dk * total)
+                    digits = min(max_digits, max(2 * digits, lost + 80))
+                    continue
+
+                rp3 = r_p_norm * r_p_norm * r_p_norm
+                term_lists = ([], [], [])
+                for idx, (qc, _, v_dir, _, v_ref, _) in enumerate(site_data):
+                    dq = Decimal.from_float(qc)
+                    dist3 = dists[idx] * dists[idx] * dists[idx]
+                    r_img3 = r_imgs[idx] * r_imgs[idx] * r_imgs[idx]
+                    for i in range(3):
+                        if v_dir[i] != 0:
+                            term_lists[i].append(dq * _fdec(v_dir[i]) / dist3)
+                        if v_ref[i] != 0:
+                            term_lists[i].append(q_imgs[idx] * _fdec(v_ref[i]) / r_img3)
+                        if fixed and r_p[i] != 0:
+                            term_lists[i].append(-q_imgs[idx] * _fdec(r_p[i]) / rp3)
+                if fixed and Q_val != 0.0:
+                    dQ = Decimal.from_float(Q_val)
+                    for i in range(3):
+                        if r_p[i] != 0:
+                            term_lists[i].append(dQ * _fdec(r_p[i]) / rp3)
+                totals = [Decimal(0), Decimal(0), Decimal(0)]
+                need_more = False
+                next_digits = digits
+                for i in range(3):
+                    nz = [abs(t) for t in term_lists[i] if t != 0]
+                    if not nz:
+                        continue
+                    max_t, min_t = max(nz), min(nz)
+                    span_need = (max_t.adjusted() - min_t.adjusted() + 80) if len(nz) >= 2 else 0
+                    if span_need > digits and digits < max_digits:
+                        need_more = True
+                        next_digits = max(next_digits, max(2 * digits, span_need))
+                        continue
+                    tot = sum(term_lists[i], Decimal(0))
+                    totals[i] = tot
+                    if tot == 0:
+                        req = max(zero_req, span_need)
+                        if digits < req and digits < max_digits:
+                            need_more = True
+                            next_digits = max(next_digits, max(req, 2 * digits))
+                    else:
+                        lost = max(0, max_t.adjusted() - tot.adjusted())
+                        if digits - lost < 40 and digits < max_digits:
+                            need_more = True
+                            next_digits = max(next_digits, max(2 * digits, lost + 80))
+                if not need_more or digits >= max_digits:
+                    return tuple(float(dk * x) for x in totals)
+                digits = min(max_digits, next_digits)
+
     def potential_at(self, point_m: Vector3) -> float:
+        from math import frexp
+        from .observables import _scaled_ratio_parts, _scaled_ratio_product, _sum_scaled_ratios
         pt = _position(point_m, 'sample point')
-        r = norm(difference(pt, self.sphere.center_m))
-        if r <= self.sphere.radius_m:
-            return self.conductor_potential_v
-        contributions = []
-        for q in (*self.sites, *self.image_sources):
-            distance = norm(difference(pt, q.position_m))
-            if distance == 0:
+        r_p = difference(pt, self.sphere.center_m)
+        r = norm(r_p)
+        a = self.sphere.radius_m
+        if r <= a or isclose(r, a, rel_tol=1e-12):
+            from fractions import Fraction
+            fa = Fraction(a)
+            rp2_exact = sum((Fraction(pt[i]) - Fraction(self.sphere.center_m[i])) ** 2 for i in range(3))
+            if rp2_exact <= fa * fa:
+                return self.conductor_potential_v
+            if r <= a:
+                for site in self.sites:
+                    if pt == site.position_m:
+                        raise SingularField('potential is singular at an external point charge')
+                return self._multi_exact_eval(pt, want_field=False)
+        four_pi = 4.0 * pi
+        eps = self.permittivity_f_per_m
+        fixed = isinstance(self.sphere.constraint, FixedNetCharge)
+        parts = []
+        need_exact = not isfinite(r)
+        for site in self.sites:
+            dist = norm(difference(pt, site.position_m))
+            if dist == 0:
                 raise SingularField('potential is singular at an external point charge')
-            contributions.append(q.charge_c/distance)
-        central = self.central_image_charge_c
-        if central:
-            contributions.append(central/r)
-        return self._k*fsum(contributions)
+            r_src = difference(site.position_m, self.sphere.center_m)
+            d_src = norm(r_src)
+            img_off = tuple(_scaled_ratio_product((a, a, r_src[i]), (d_src, d_src)) for i in range(3))
+            reflected = tuple(r_p[i] - img_off[i] for i in range(3))
+            r_img = norm(reflected)
+            if (
+                not (isfinite(dist) and isfinite(r_img) and r_img > 0.0)
+                or any(r_src[i] != 0.0 and abs(img_off[i]) < 1e-290 for i in range(3))
+                or any(
+                    r_p[i] != 0.0 and img_off[i] != 0.0 and abs(reflected[i]) < 0.01 * max(abs(r_p[i]), abs(img_off[i]))
+                    for i in range(3)
+                )
+            ):
+                need_exact = True
+                continue
+            parts.append(_scaled_ratio_parts((site.charge_c,), (four_pi, eps, dist)))
+            parts.append(_scaled_ratio_parts((-site.charge_c, a), (four_pi, eps, d_src, r_img)))
+            if fixed:
+                parts.append(_scaled_ratio_parts((site.charge_c, a), (four_pi, eps, d_src, r)))
+        if need_exact:
+            return self._multi_exact_eval(pt, want_field=False)
+        if fixed:
+            parts.append(_scaled_ratio_parts((self.sphere.constraint.charge_c,), (four_pi, eps, r)))
+        total = _sum_scaled_ratios(parts)
+        nonzero = [(m, e) for m, e in parts if m != 0.0]
+        if len(nonzero) >= 2 and (not isfinite(total) or total == 0.0 or frexp(abs(total))[1] < max(e for _, e in nonzero) - 10):
+            return self._multi_exact_eval(pt, want_field=False)
+        return total
 
     def electric_field_at(self, point_m: Vector3) -> Vector3:
+        from math import frexp
+        from .observables import _scaled_ratio_parts, _scaled_ratio_product, _sum_scaled_ratios
         pt = _position(point_m, 'sample point')
-        delta = difference(pt, self.sphere.center_m)
-        r = norm(delta)
-        if isclose(r, self.sphere.radius_m, rel_tol=1e-12):
-            raise SingularField('electric field jumps at the conducting surface')
-        if r < self.sphere.radius_m:
-            return (0.0, 0.0, 0.0)
-        images = self.image_sources
+        r_p = difference(pt, self.sphere.center_m)
+        r = norm(r_p)
+        a = self.sphere.radius_m
+        if r <= a or isclose(r, a, rel_tol=1e-12):
+            from fractions import Fraction
+            fa = Fraction(a)
+            rp2_exact = sum((Fraction(pt[i]) - Fraction(self.sphere.center_m[i])) ** 2 for i in range(3))
+            if rp2_exact == fa * fa:
+                raise SingularField('electric field jumps at the conducting surface')
+            if rp2_exact < fa * fa:
+                return (0.0, 0.0, 0.0)
+            if r <= a:
+                for site in self.sites:
+                    if pt == site.position_m:
+                        raise SingularField('electric field is singular at an external point charge')
+                return self._multi_exact_eval(pt, want_field=True)
+        four_pi = 4.0 * pi
+        eps = self.permittivity_f_per_m
+        fixed = isinstance(self.sphere.constraint, FixedNetCharge)
         terms = [[], [], []]
-        for q in (*self.sites, *images):
-            displacement = difference(pt, q.position_m)
-            distance = norm(displacement)
-            if distance == 0:
+        need_exact = not isfinite(r)
+        for site in self.sites:
+            direct = difference(pt, site.position_m)
+            dist = norm(direct)
+            if dist == 0:
                 raise SingularField('electric field is singular at an external point charge')
-            for i, value in enumerate(_field(self._k, q.charge_c, displacement, distance)):
-                terms[i].append(value)
-        central = self.central_image_charge_c
-        if central:
-            for i, value in enumerate(_field(self._k, central, delta, r)):
-                terms[i].append(value)
-        return tuple(fsum(term) for term in terms)
+            r_src = difference(site.position_m, self.sphere.center_m)
+            d_src = norm(r_src)
+            img_off = tuple(_scaled_ratio_product((a, a, r_src[i]), (d_src, d_src)) for i in range(3))
+            reflected = tuple(r_p[i] - img_off[i] for i in range(3))
+            r_img = norm(reflected)
+            if (
+                not (isfinite(dist) and isfinite(r_img) and r_img > 0.0)
+                or any(r_src[i] != 0.0 and abs(img_off[i]) < 1e-290 for i in range(3))
+                or any(
+                    r_p[i] != 0.0 and img_off[i] != 0.0 and abs(reflected[i]) < 0.01 * max(abs(r_p[i]), abs(img_off[i]))
+                    for i in range(3)
+                )
+            ):
+                need_exact = True
+                continue
+            for i in range(3):
+                terms[i].append(_scaled_ratio_parts((site.charge_c, direct[i]), (four_pi, eps, dist, dist, dist)))
+                terms[i].append(_scaled_ratio_parts((-site.charge_c, a, reflected[i]), (four_pi, eps, d_src, r_img, r_img, r_img)))
+                if fixed:
+                    terms[i].append(_scaled_ratio_parts((site.charge_c, a, r_p[i]), (four_pi, eps, d_src, r, r, r)))
+        if need_exact:
+            return self._multi_exact_eval(pt, want_field=True)
+        if fixed:
+            Q = self.sphere.constraint.charge_c
+            for i in range(3):
+                terms[i].append(_scaled_ratio_parts((Q, r_p[i]), (four_pi, eps, r, r, r)))
+        out = tuple(_sum_scaled_ratios(term) for term in terms)
+        for i in range(3):
+            nonzero = [(m, e) for m, e in terms[i] if m != 0.0]
+            if len(nonzero) >= 2 and (not isfinite(out[i]) or out[i] == 0.0 or frexp(abs(out[i]))[1] < max(e for _, e in nonzero) - 10):
+                return self._multi_exact_eval(pt, want_field=True)
+        return out
 
     def surface_charge_density_at(self, surface: Literal['outer'], point_m: Vector3) -> float:
         if surface != 'outer':
@@ -217,36 +504,16 @@ class ExternalMultiSphereSolution:
     def conductor_force_on_charge_n(self, index: int) -> Vector3:
         """Force on an active external site from the METAL only, no direct pair force."""
         from .grounded_plane import _checked_site_index
-        site = self.sites[_checked_site_index(index, len(self.sites))]
-        pt = site.position_m
-        contributions = [[],[],[]]
-        for image in self.image_sources:
-            delta = difference(pt,image.position_m)
-            r = norm(delta)
-            for k, value in enumerate(_pair_force(self._k, site.charge_c, image.charge_c, delta, r)):
-                contributions[k].append(value)
-        central = self.central_image_charge_c
-        if central:
-            delta = difference(pt,self.sphere.center_m)
-            r = norm(delta)
-            for k, value in enumerate(_pair_force(self._k, site.charge_c, central, delta, r)):
-                contributions[k].append(value)
-        return tuple(fsum(parts) for parts in contributions)
+        from .observables import _sphere_force_only
+        idx = _checked_site_index(index, len(self.sites))
+        return _sphere_force_only(self, idx, include_direct=False)
 
     def force_on_charge_n(self, index: int) -> Vector3:
         """Total force on active site, including other REAL charges, excluding its own field."""
         from .grounded_plane import _checked_site_index
-        site = self.sites[_checked_site_index(index, len(self.sites))]
-        conductor = self.conductor_force_on_charge_n(index)
-        terms = [[conductor[k]] for k in range(3)]
-        for j,other in enumerate(self.sites):
-            if j == index:
-                continue
-            delta = difference(site.position_m,other.position_m)
-            r = norm(delta)
-            for k, value in enumerate(_pair_force(self._k, site.charge_c, other.charge_c, delta, r)):
-                terms[k].append(value)
-        return tuple(fsum(part) for part in terms)
+        from .observables import _sphere_force_only
+        idx = _checked_site_index(index, len(self.sites))
+        return _sphere_force_only(self, idx, include_direct=True)
 
     @property
     def interaction_energy_j(self) -> float:
@@ -256,26 +523,8 @@ class ExternalMultiSphereSolution:
         central-monopole correction is k*((Q+S)^2-Q^2)/(2*a), S=sum(q*a/d).
         Its position derivative gives the correct total force on each charge.
         """
-        k = self._k
-        pairs = []
-        for i,source in enumerate(self.sites):
-            for other in self.sites[i+1:]:
-                r = norm(difference(source.position_m,other.position_m))
-                pairs.append((k*(source.charge_c/r))*other.charge_c)
-        images = self.image_sources
-        grounded_image = .5*fsum(
-            (k*(source.charge_c/norm(difference(source.position_m,image.position_m))))
-            * image.charge_c
-            for source in self.sites for image in images
-        )
-        central_energy = 0.0
-        if isinstance(self.sphere.constraint, FixedNetCharge):
-            Q = self.sphere.constraint.charge_c
-            S = -fsum(image.charge_c for image in images)
-            # Expanded difference of squares avoids cancelling two close large terms.
-            a = self.sphere.radius_m
-            central_energy = fsum(((k*(Q/a))*S, (k*(S/a))*S/2))
-        return fsum((*pairs,grounded_image,central_energy))
+        from .observables import _sphere_energy_only
+        return _sphere_energy_only(self)
 
 
 class ExternalMultiSphereBackend:
@@ -286,13 +535,15 @@ class ExternalMultiSphereBackend:
     def solve(self, problem: ElectrostaticProblem) -> ExternalMultiSphereSolution:
         if not self.supports(problem):
             raise UnsupportedProblem('multiple external charges require one grounded or fixed-Q solid sphere, all sites strictly outside, and finite source strengths')
+        from .observables import _scaled_ratio_product
         sphere = problem.conductors[0]
         sites = active_external_sites(problem)
-        images_total = fsum(-site.charge_c*(sphere.radius_m/
-                                            norm(difference(site.position_m,sphere.center_m)))
-                            for site in sites)
+        images_total = fsum(
+            _scaled_ratio_product((-site.charge_c, sphere.radius_m),
+                                  (norm(difference(site.position_m, sphere.center_m)),))
+            for site in sites
+        )
         Q = images_total if isinstance(sphere.constraint,Grounded) else sphere.constraint.charge_c
-        central = 0.0 if isinstance(sphere.constraint,Grounded) else Q-images_total
-        potential = (central/sphere.radius_m)/(4*pi*problem.permittivity_f_per_m)
+        potential = _multi_conductor_potential_v(sphere, sites, problem.permittivity_f_per_m)
         conductor = ConductorResult(sphere.name,potential,Q,0.0,Q)
         return ExternalMultiSphereSolution(sphere,sites,problem.permittivity_f_per_m,(conductor,))

@@ -15,7 +15,15 @@ from itertools import islice
 import os
 import tempfile
 
-from .model import ConductingPlane, ElectrostaticProblem, Vector3, _position
+from .model import (
+    ConductingPlane,
+    ElectrostaticProblem,
+    Vector3,
+    _UnitDirection,
+    _canonical_exact_direction,
+    _plane_raw_normal,
+    _position,
+)
 from .geometry import SphereBoundary, CylinderSideBoundary, contains_metal, physical_boundaries, slice_geometry
 from .solver import FieldSolution, OutsideDomain, SingularField
 from ._directions import unit_direction
@@ -37,7 +45,7 @@ def unit(v):
     return unit_direction(v)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class SliceSpec:
     """An orthonormal 3D plane, rectangular coordinates and square grid count."""
     origin_m: Vector3 = (0., 0., 0.)
@@ -46,14 +54,28 @@ class SliceSpec:
     x_range_m: tuple[float, float] = (-.3, .3)
     y_range_m: tuple[float, float] = (-.3, .3)
     resolution: int = 61
+    _authored_u: Vector3 | None = field(default=None, repr=False, compare=False)
+    _authored_v: Vector3 | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         object.__setattr__(self, 'origin_m', _position(self.origin_m, 'plane origin'))
-        u, v = unit(_position(self.u, 'u')), unit(_position(self.v, 'v'))
+        if isinstance(self.u, _UnitDirection):
+            u_src = self.u._raw if self.u._has_raw else (self._authored_u if self._authored_u is not None else self.u)
+        else:
+            u_src = self.u
+        if isinstance(self.v, _UnitDirection):
+            v_src = self.v._raw if self.v._has_raw else (self._authored_v if self._authored_v is not None else self.v)
+        else:
+            v_src = self.v
+        raw_u = _position(u_src, 'u')
+        raw_v = _position(v_src, 'v')
+        u, v = unit(raw_u), unit(raw_v)
         if abs(dot(u, v)) > 1e-10:
             raise ValueError('plane axes must be orthogonal')
-        object.__setattr__(self, 'u', u)
-        object.__setattr__(self, 'v', v)
+        object.__setattr__(self, 'u', _UnitDirection(u, raw_u))
+        object.__setattr__(self, 'v', _UnitDirection(v, raw_v))
+        object.__setattr__(self, '_authored_u', raw_u)
+        object.__setattr__(self, '_authored_v', raw_v)
         for name in ('x_range_m', 'y_range_m'):
             bounds = getattr(self, name)
             if len(bounds) != 2 or not all(isfinite(x) for x in bounds) or bounds[0] >= bounds[1]:
@@ -61,6 +83,26 @@ class SliceSpec:
             object.__setattr__(self, name, tuple(float(x) for x in bounds))
         if isinstance(self.resolution, bool) or not isinstance(self.resolution, int) or not 9 <= self.resolution <= 201:
             raise ValueError('resolution must be an integer in [9, 201]')
+
+    def _identity_key(self):
+        return (
+            self.origin_m,
+            tuple(self.u),
+            _canonical_exact_direction(_plane_raw_normal(self.u)),
+            tuple(self.v),
+            _canonical_exact_direction(_plane_raw_normal(self.v)),
+            self.x_range_m,
+            self.y_range_m,
+            self.resolution,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SliceSpec):
+            return NotImplemented
+        return self._identity_key() == other._identity_key()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_key())
 
     @property
     def normal(self):
@@ -166,6 +208,7 @@ class SamplingContext:
     notes: tuple[str, ...] = ()
     conductor_results_method: str = 'Supplied solver conductor properties; provenance not specified.'
     domain_cylinder: CylindricalDomain | None = None
+    plane_profile_at: Callable[..., float] | None = None
 
     def region(self, point):
         if self.domain_radius_m is not None and hypot(*sub(point, self.domain_center_m)) >= self.domain_radius_m:
@@ -410,8 +453,17 @@ def sample_frame(context: SamplingContext, plane: SliceSpec, *, label='Simulatio
                              for i in range(profile_samples)]
                 values=[]
                 for d in distances:
-                    point = plane.world((x0+d*tangent[0],y0+d*tangent[1]))
-                    values.append(_profile_value(context,conductor.name,'outer',point))
+                    if context.plane_profile_at is not None:
+                        values.append(_finite(
+                            context.plane_profile_at(
+                                conductor.name, 'outer', plane.origin_m, plane.u, plane.v,
+                                x0, y0, tangent, d,
+                            ),
+                            'surface density',
+                        ))
+                    else:
+                        point = plane.world((x0+d*tangent[0],y0+d*tangent[1]))
+                        values.append(_profile_value(context,conductor.name,'outer',point))
                 profiles.append({'conductor':conductor.name,'surface':'outer',
                                  'coordinate_m':distances,'sigma_c_per_m2':values,
                                  'method':context.density_method})
@@ -427,7 +479,11 @@ def sample_frame(context: SamplingContext, plane: SliceSpec, *, label='Simulatio
                                  'sigma_c_per_m2':values,'method':context.density_method})
     geometry = [slice_geometry(c,plane) for c in context.problem.conductors]
     charges = [{'charge_c':q,'position_m':list(p),'slice_position_m':plane.project(p)} for p,q in _sites(context.problem)]
-    frame = {'label':label,'backend':context.backend,'plane':asdict(plane),'grid':grid,
+    frame = {'label':label,'backend':context.backend,
+            'plane':{'origin_m':plane.origin_m,'u':plane.u,'v':plane.v,
+                     'x_range_m':plane.x_range_m,'y_range_m':plane.y_range_m,
+                     'resolution':plane.resolution},
+            'grid':grid,
             'contours':contour_segments(grid,levels,context,plane),'field_lines':lines,
             'line_termination_counts':terminations,
             'profiles':profiles,'geometry':geometry,'charges':charges,

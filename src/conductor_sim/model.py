@@ -1,13 +1,16 @@
 """Immutable, solver-independent electrostatic problem definitions (SI units)."""
 from __future__ import annotations
-from dataclasses import dataclass
-from math import isfinite
+from dataclasses import dataclass, field
+from fractions import Fraction
+from math import fsum, hypot, isfinite
 from numbers import Integral
+from sys import float_info
 from typing import TypeAlias
 
 from ._directions import unit_direction
 
 EPSILON_0 = 8.8541878128e-12
+_MIN_NORMAL = float_info.min
 Vector3: TypeAlias = tuple[float, float, float]
 ORIGIN: Vector3 = (0.0, 0.0, 0.0)
 
@@ -109,7 +112,112 @@ class SolidSphere:
 
 
 
-@dataclass(frozen=True, slots=True)
+class _UnitDirection(tuple):
+    """Immutable unit-length float 3-tuple of plain floats preserving authored direction."""
+
+    def __new__(cls, items, raw: Vector3 | None = None):
+        unit_t = tuple(float(x) for x in items)
+        has_raw = raw is not None
+        raw_t = unit_t if raw is None else tuple(float(x) for x in raw)
+        obj = super().__new__(cls, unit_t)
+        store = object.__getattribute__(obj, "__dict__")
+        store["_raw"] = raw_t
+        store["_has_raw"] = has_raw
+        return obj
+
+    def __getattribute__(self, name: str):
+        if name == "__dict__":
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute '__dict__'")
+        return super().__getattribute__(name)
+
+    @property
+    def _raw(self) -> Vector3:
+        return object.__getattribute__(self, "__dict__")["_raw"]
+
+    @property
+    def _has_raw(self) -> bool:
+        return object.__getattribute__(self, "__dict__")["_has_raw"]
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"{type(self).__name__!r} object is immutable")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"{type(self).__name__!r} object is immutable")
+
+    def __reduce__(self):
+        return (_UnitDirection, (tuple(self), self._raw))
+
+
+def _canonical_exact_direction(raw: Vector3) -> tuple[Fraction, Fraction, Fraction]:
+    fr = tuple(Fraction(x) for x in raw)
+    m = max(abs(x) for x in fr)
+    return tuple(x / m for x in fr)
+
+
+def _plane_raw_normal(normal: Vector3, raw_normal: Vector3 | None = None) -> Vector3:
+    if raw_normal is not None:
+        return raw_normal
+    if isinstance(normal, _UnitDirection):
+        return normal._raw
+    return normal
+
+
+def _plane_exact_numerator(
+    point: Vector3,
+    point_m: Vector3,
+    normal: Vector3,
+    raw_normal: Vector3 | None = None,
+) -> Fraction:
+    rn = _plane_raw_normal(normal, raw_normal)
+    return sum(
+        (Fraction(point[i]) - Fraction(point_m[i])) * Fraction(rn[i])
+        for i in range(3)
+    )
+
+
+def _plane_signed_distance(
+    point: Vector3,
+    point_m: Vector3,
+    normal: Vector3,
+    raw_normal: Vector3 | None = None,
+) -> float:
+    """Cancellation-, overflow-, and subnormal-safe signed distance to a plane."""
+    rn = _plane_raw_normal(normal, raw_normal)
+    max_coord = max(
+        (max(abs(point[i]), abs(point_m[i])) for i in range(3) if rn[i] != 0.0),
+        default=0.0,
+    )
+    if max_coord == 0.0:
+        return 0.0
+    if (
+        _MIN_NORMAL * 1e4 <= max_coord <= 1e150
+        and all((rn[i] == 0.0) or (abs(normal[i]) >= _MIN_NORMAL * 1e4) for i in range(3))
+    ):
+        terms = tuple((point[i] - point_m[i]) * normal[i] for i in range(3))
+        if all(isfinite(t) for t in terms):
+            raw = fsum(terms)
+            bound = max(
+                (max(abs(point[i]), abs(point_m[i])) * abs(normal[i]) for i in range(3)),
+                default=0.0,
+            )
+            if isfinite(raw) and abs(raw) >= 0.01 * bound and abs(raw) >= _MIN_NORMAL * 1e4:
+                return raw
+    exact_num = sum(
+        (Fraction(point[i]) - Fraction(point_m[i])) * Fraction(rn[i])
+        for i in range(3)
+    )
+    if exact_num == 0:
+        return 0.0
+    r_max = max(abs(Fraction(x)) for x in rn)
+    r_norm_scaled = hypot(*(float(Fraction(x) / r_max) for x in rn))
+    exact = exact_num / (r_max * Fraction(r_norm_scaled))
+    try:
+        return float(exact)
+    except OverflowError:
+        return float('inf') if exact > 0 else float('-inf')
+
+
+@dataclass(frozen=True, slots=True, eq=False)
 class ConductingPlane:
     """Ideal infinite conductor occupying the negative-normal half-space.
 
@@ -124,12 +232,23 @@ class ConductingPlane:
     normal: Vector3 = (0.0, 0.0, 1.0)
     constraint: ElectricalConstraint = Grounded()
     name: str = "plane"
+    _authored_normal: Vector3 | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "point_m", _position(self.point_m, "plane point"))
-        vector = _position(self.normal, "plane normal")
-        object.__setattr__(self, "normal", unit_direction(
-            vector, "plane normal must be finite and nonzero"))
+        raw_input = self.normal
+        if isinstance(raw_input, _UnitDirection):
+            if raw_input._has_raw:
+                vector = _position(raw_input._raw, "plane normal")
+            elif self._authored_normal is not None:
+                vector = _position(self._authored_normal, "plane normal")
+            else:
+                vector = _position(raw_input, "plane normal")
+        else:
+            vector = _position(raw_input, "plane normal")
+        unit = unit_direction(vector, "plane normal must be finite and nonzero")
+        object.__setattr__(self, "normal", _UnitDirection(unit, vector))
+        object.__setattr__(self, "_authored_normal", vector)
         if not isinstance(self.constraint, (Grounded, FixedPotential)):
             raise TypeError("an infinite conducting plane requires Grounded() or FixedPotential(V)")
         if (not isinstance(self.name, str) or not self.name.strip()
@@ -137,10 +256,35 @@ class ConductingPlane:
                 or any(ord(c) < 32 or c in '"\\' for c in self.name)):
             raise ValueError("invalid conducting-plane name")
 
+    @property
+    def _raw_normal(self) -> Vector3:
+        return _plane_raw_normal(self.normal)
+
+    def _identity_key(self):
+        return (
+            self.point_m,
+            tuple(self.normal),
+            _canonical_exact_direction(self._raw_normal),
+            self.constraint,
+            self.name,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, ConductingPlane):
+            return NotImplemented
+        return self._identity_key() == other._identity_key()
+
+    def __hash__(self) -> int:
+        return hash(self._identity_key())
+
     def signed_distance_m(self, point_m: Vector3) -> float:
         """Positive in vacuum; zero at metal surface; negative inside metal."""
-        point = _position(point_m, "point")
-        return sum((point[i] - self.point_m[i]) * self.normal[i] for i in range(3))
+        return _plane_signed_distance(
+            _position(point_m, "point"),
+            self.point_m,
+            self.normal,
+            self._raw_normal,
+        )
 
 Conductor: TypeAlias = SphericalShell | SolidSphere | ConductingPlane
 

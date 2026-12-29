@@ -243,8 +243,11 @@ def _frame_placeholder(plane, row, sample_index, spec):
           'potential_v':[[None,None],[None,None]],
           'electric_field_v_per_m':[[None,None],[None,None]],
           'region':[['unsampled','unsampled'],['unsampled','unsampled']]}
+    plane_dict={'origin_m':plane.origin_m,'u':tuple(plane.u),'v':tuple(plane.v),
+                'x_range_m':plane.x_range_m,'y_range_m':plane.y_range_m,
+                'resolution':plane.resolution}
     return dict(label=f'Elapsed time {row.time_s:.5g} s',
-        backend='Analytical prescribed field',plane=asdict(plane),grid=grid,
+        backend='Analytical prescribed field',plane=plane_dict,grid=grid,
         contours=[],field_lines=[],line_termination_counts={},profiles=[],
         potential_interpolation={'method':'no-spatial-map','cells':[[False]],'boundary':[]},
         potential_refinements=[],geometry=[],

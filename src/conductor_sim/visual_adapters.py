@@ -1,7 +1,10 @@
 """Optional visual metadata adapters; the sampling/tracing engine knows no solver."""
+from fractions import Fraction
 from math import acos, fsum, hypot, pi
 
-from .model import ConductingPlane
+from .model import ConductingPlane, _plane_raw_normal
+from .geometry import _scaled_norm_fraction
+from .observables import _scaled_ratio_product
 from .grounded_plane import GroundedPlaneSolution
 from .parallel_plates import ParallelPlateSolution
 from .analytical import ConcentricShellSolution
@@ -25,6 +28,7 @@ def context_for_solution(problem, solution):
     retains ownership of a supplied solution; only sample_sweep owns/closes it.
     """
     density = None
+    plane_profile_at = None
     method = 'unavailable'
     radius = None
     cylinder = None
@@ -121,6 +125,82 @@ def context_for_solution(problem, solution):
             notes.append('Infinite plates at different potentials have unbounded total charge, not a finite plate Q.')
         elif isinstance(solution,GroundedPlaneSolution):
             density = lambda name,face,point: solution.surface_charge_density_at(face,point)
+            def plane_profile_at(name,face,origin_m,u_vec,v_vec,x0,y0,tangent,d):
+                if face != 'outer':
+                    raise ValueError("the ideal plane has one exposed conducting surface")
+                raw_n = _plane_raw_normal(solution.plane.normal)
+                raw_u = _plane_raw_normal(u_vec)
+                raw_v = _plane_raw_normal(v_vec)
+                fn = tuple(Fraction(x) for x in raw_n)
+                n_sq = sum(x * x for x in fn)
+                fu_raw = tuple(Fraction(x) for x in raw_u)
+                fv_raw = tuple(Fraction(x) for x in raw_v)
+                u_norm = _scaled_norm_fraction(fu_raw)
+                v_norm = _scaled_norm_fraction(fv_raw)
+                fu = tuple(x / u_norm for x in fu_raw)
+                fv = tuple(x / v_norm for x in fv_raw)
+                raw_nx = sum(fn[i] * fu_raw[i] for i in range(3))
+                raw_ny = sum(fn[i] * fv_raw[i] for i in range(3))
+                fnx = Fraction(0) if raw_nx == 0 else raw_nx / u_norm
+                fny = Fraction(0) if raw_ny == 0 else raw_ny / v_norm
+                fdenom = fnx * fnx + fny * fny
+                if fdenom > 0:
+                    fd0 = sum(
+                        (Fraction(origin_m[i]) - Fraction(solution.plane.point_m[i])) * fn[i]
+                        for i in range(3)
+                    )
+                    fx0 = -fd0 * fnx / fdenom
+                    fy0 = -fd0 * fny / fdenom
+                else:
+                    fx0, fy0 = Fraction(x0), Fraction(y0)
+                fx = fx0 + Fraction(d) * Fraction(tangent[0])
+                fy = fy0 + Fraction(d) * Fraction(tangent[1])
+                pos_offset = tuple(fx * fu[i] + fy * fv[i] for i in range(3))
+                h_off = sum(
+                    ((Fraction(origin_m[i]) - Fraction(solution.plane.point_m[i])) + pos_offset[i]) * fn[i]
+                    for i in range(3)
+                ) / n_sq
+                from sys import float_info
+                from .model import _plane_exact_numerator
+                min_normal = float_info.min * 1e4
+                n_norm = _scaled_norm_fraction(fn)
+                terms = []
+                for q in solution.sources:
+                    hq = solution.plane.signed_distance_m(q.position_m)
+                    delta_f = tuple(
+                        (Fraction(origin_m[i]) - Fraction(q.position_m[i])) + pos_offset[i] - h_off * fn[i]
+                        for i in range(3)
+                    )
+                    d_max = max(abs(x) for x in delta_f)
+                    if d_max == 0:
+                        raise ZeroDivisionError("surface-density point coincides with point source")
+                    r_scaled = hypot(*(float(x / d_max) for x in delta_f))
+                    try:
+                        d_max_f = float(d_max)
+                    except OverflowError:
+                        d_max_f = float("inf")
+                    if (
+                        min_normal <= d_max_f < float("inf")
+                        and min_normal <= abs(hq) < float("inf")
+                    ):
+                        r_val = d_max_f * r_scaled
+                        if r_val < float("inf"):
+                            terms.append(_scaled_ratio_product((q.charge_c, hq), (2.0 * pi, r_val, r_val, r_val)))
+                            continue
+                    exact_hq = (
+                        Fraction(hq)
+                        if min_normal <= abs(hq) < float("inf")
+                        else _plane_exact_numerator(q.position_m, solution.plane.point_m, solution.plane.normal, raw_n) / n_norm
+                    )
+                    exact_term = (
+                        Fraction(q.charge_c) * exact_hq
+                        / (Fraction(2.0 * pi) * (d_max ** 3) * Fraction(r_scaled) ** 3)
+                    )
+                    try:
+                        terms.append(float(exact_term))
+                    except OverflowError:
+                        terms.append(float("inf") if exact_term > 0 else float("-inf"))
+                return -fsum(terms)
             method = 'exact grounded infinite-plane mirror-charge density'
         elif isinstance(solution,ExternalMultiSphereSolution):
             density = lambda name,face,point: solution.surface_charge_density_at(face,point)
@@ -153,4 +233,5 @@ def context_for_solution(problem, solution):
             method = 'uniform analytical density from conductor surface total'
     return SamplingContext(problem,solution,type(solution).__name__,tuple(masks),center,radius,density,method,tuple(notes),
                            conductor_results_method=conductor_method,
-                           domain_cylinder=cylinder)
+                           domain_cylinder=cylinder,
+                           plane_profile_at=plane_profile_at)
