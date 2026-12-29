@@ -1345,7 +1345,10 @@ def _fmt_exact(val: float) -> str:
 
 def _render_planar_state_svg(state: dict) -> str:
     prof = state["profile"]
-    x_origin = float(state.get("x_origin_m", 0.0))
+    raw_origin = state.get("x_origin_m", 0.0)
+    if type(raw_origin) not in (int, float) or not isfinite(raw_origin):
+        raise ValueError(f"expected finite numeric x_origin_m, got {raw_origin!r}")
+    x_origin = float(raw_origin)
     use_local = "x_local_m" in prof
     xs = prof["x_local_m"] if use_local else prof["x_m"]
     vs = prof["potential_v"]
@@ -1360,16 +1363,21 @@ def _render_planar_state_svg(state: dict) -> str:
     def sx(x: float) -> float:
         return left + (x - x_lo) / x_span * (right - left)
 
+    def _to_plot_x(val: float) -> float:
+        if type(val) not in (int, float) or not isfinite(val):
+            raise ValueError(f"expected finite numeric coordinate, got {val!r}")
+        return float(Fraction(val) - Fraction(x_origin)) if use_local else float(val)
+
     def plate_coord(p: dict) -> float:
-        return p["x_local_m"] if (use_local and "x_local_m" in p) else p["x_m"]
+        return float(p["x_local_m"]) if (use_local and "x_local_m" in p) else _to_plot_x(p["x_m"])
 
     def layer_span(layer: dict) -> tuple[float, float]:
-        if use_local and "x_local_start_m" in layer and "x_local_end_m" in layer:
-            return layer["x_local_start_m"], layer["x_local_end_m"]
-        return layer["x_start_m"], layer["x_end_m"]
+        s0 = float(layer["x_local_start_m"]) if (use_local and "x_local_start_m" in layer) else _to_plot_x(layer["x_start_m"])
+        s1 = float(layer["x_local_end_m"]) if (use_local and "x_local_end_m" in layer) else _to_plot_x(layer["x_end_m"])
+        return s0, s1
 
     def disc_coord(disc: dict) -> float:
-        return disc["x_local_m"] if (use_local and "x_local_m" in disc) else disc["x_m"]
+        return float(disc["x_local_m"]) if (use_local and "x_local_m" in disc) else _to_plot_x(disc["x_m"])
 
     # 1. Cross-section schematic SVG (height 125)
     schem_parts = [
@@ -1538,18 +1546,15 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
             for p in state["plates"]
         )
         layer_rows_list = []
-        derived_iface_locals: list[float] = []
-        derived_ok = True
+        derived_iface_locals: list[float | None] = []
         for g in state["gaps"]:
             if not _is_int(g["gap_index"]):
                 raise ValueError("gap_index must be an integer")
             layers = g["layers"]
-            if layers and "x_local_start_m" in layers[0] and all("x_local_end_m" in l for l in layers):
-                derived_iface_locals.append(layers[0]["x_local_start_m"])
+            if layers:
+                derived_iface_locals.append(layers[0].get("x_local_start_m"))
                 for l in layers:
-                    derived_iface_locals.append(l["x_local_end_m"])
-            else:
-                derived_ok = False
+                    derived_iface_locals.append(l.get("x_local_end_m"))
             for l in layers:
                 if not _is_int(l["layer_index"]):
                     raise ValueError("layer_index must be an integer")
@@ -1566,10 +1571,10 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
         layer_rows = "".join(layer_rows_list)
         iface_section = ""
         if state["dielectric_interfaces"]:
-            use_derived = shifted and derived_ok and len(derived_iface_locals) == len(state["dielectric_interfaces"])
+            align_derived = shifted and len(derived_iface_locals) == len(state["dielectric_interfaces"])
             iface_rows = "".join(
                 f"<tr><td>{escape(str(d['kind']))}</td>"
-                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else (derived_iface_locals[idx] if use_derived else _local_fallback(d['coordinate_m'])))}</td>"
+                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else (derived_iface_locals[idx] if (align_derived and derived_iface_locals[idx] is not None) else _local_fallback(d['coordinate_m'])))}</td>"
                 f"<td>{_fmt(d['left_kappa'])} → {_fmt(d['right_kappa'])}</td>"
                 f"<td>{_fmt(d['sigma_bound_c_per_m2'], scale=1e9)}</td>"
                 f"<td>{_fmt(d['total_bound_charge_c'], scale=1e9)}</td></tr>"

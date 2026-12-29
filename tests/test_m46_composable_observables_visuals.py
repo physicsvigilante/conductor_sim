@@ -840,3 +840,43 @@ def test_m46_sol_v2_reproducers():
     assert "<td>0</td>" in iface_part
     assert "<td>5e-07</td>" in iface_part
     assert "<td>1e-06</td>" in iface_part
+
+    # 7. Sol v5: partial local-coordinate omission keeps SVG in-bounds and preserves per-boundary interface recovery
+    rec_partial = copy.deepcopy(rec_um)
+    rec_partial["states"][0]["plates"][0].pop("x_local_m", None)
+    rec_partial["states"][0]["gaps"][0]["layers"][0].pop("x_local_end_m", None)
+    html_partial = render_planar_stack_html(rec_partial, title="Partial local fallback")
+    plate_xs = [float(m) for m in re.findall(r'<line x1="([^"]+)" y1="16" x2="[^"]+" y2="102"', html_partial)]
+    assert len(plate_xs) == 2
+    assert all(78.0 <= px <= 732.0 for px in plate_xs)
+
+    # Two-gap 1-ULP stack: omitting one layer endpoint in gap 1 still recovers gap 0 midpoint exactly
+    p_2gap = PlanarStackProblem(
+        ("P0", "P1", "P2"),
+        (x0, x0 + gap_w, x0 + 2.0 * gap_w),
+        0.01,
+        (
+            ConductorGroup(("P0",), FixedPotential(0.0)),
+            ConductorGroup(("P1",), FixedNetCharge(0.0)),
+            ConductorGroup(("P2",), FixedPotential(6.0)),
+        ),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        gap_layers=(
+            (DielectricLayer(gap_w / 2.0, 2.0), DielectricLayer(gap_w / 2.0, 4.0)),
+            (DielectricLayer(gap_w / 2.0, 2.0), DielectricLayer(gap_w / 2.0, 4.0)),
+        ),
+    )
+    rec_2gap = sample_planar_stack_view(p_2gap, samples_per_layer=3)
+    for d in rec_2gap["states"][0]["dielectric_interfaces"]:
+        d.pop("x_local_m", None)
+    rec_2gap["states"][0]["gaps"][1]["layers"][1].pop("x_local_end_m", None)
+    html_2gap = render_planar_stack_html(rec_2gap, title="Two-gap partial")
+    iface_2gap = html_2gap.split("Bound Dielectric Interface Charges")[1].split("</table>")[0]
+    assert f"<td>{gap_w / 2.0:.4g}</td>" in iface_2gap
+
+    # Non-numeric x_origin_m raises ValueError cleanly (not TypeError)
+    bad_orig = copy.deepcopy(rec_um)
+    bad_orig["states"][0]["x_origin_m"] = None
+    with pytest.raises(ValueError, match="x_origin_m"):
+        render_planar_stack_html(bad_orig)
