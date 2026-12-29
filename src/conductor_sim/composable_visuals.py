@@ -1343,13 +1343,171 @@ def _fmt_exact(val: float) -> str:
     return repr(float(val))
 
 
-def _render_planar_state_svg(state: dict) -> str:
+def _resolve_planar_coords(state: dict) -> dict:
+    """Resolve one consistent coordinate frame for SVG schematic, guides, and HTML tables."""
     prof = state["profile"]
     raw_origin = state.get("x_origin_m", 0.0)
     if type(raw_origin) not in (int, float) or not isfinite(raw_origin):
         raise ValueError(f"expected finite numeric x_origin_m, got {raw_origin!r}")
     x_origin = float(raw_origin)
     use_local = "x_local_m" in prof
+    shifted = use_local and x_origin != 0.0
+
+    def _to_coord(val: float) -> float:
+        if type(val) not in (int, float) or not isfinite(val):
+            raise ValueError(f"expected finite numeric coordinate, got {val!r}")
+        return float(Fraction(val) - Fraction(x_origin)) if use_local else float(val)
+
+    def _opt_num(mapping: dict, key: str) -> float | None:
+        if not use_local or key not in mapping or mapping[key] is None:
+            return None
+        val = mapping[key]
+        if type(val) not in (int, float) or not isfinite(val):
+            raise ValueError(f"expected finite numeric {key}, got {val!r}")
+        return float(val)
+
+    # Profile break coordinates from exact x_local_m at every electric_field_v_per_m == None
+    discs = prof["discontinuities"]
+    break_locals: list[float] = []
+    if use_local:
+        px = prof["x_local_m"]
+        pe = prof["electric_field_v_per_m"]
+        break_locals = [float(px[i]) for i, e in enumerate(pe) if e is None]
+    disc_coords: list[float] = []
+    for k, d in enumerate(discs):
+        val = _opt_num(d, "x_local_m")
+        if val is None and use_local and len(break_locals) == len(discs):
+            val = break_locals[k]
+        if val is None:
+            val = _to_coord(d["x_m"])
+        disc_coords.append(val)
+
+    # Align discontinuity guides to gap interior kappa jumps and plates
+    plate_disc_coords = [c for d, c in zip(discs, disc_coords) if d.get("kind") == "plate"]
+    jump_disc_coords = [c for d, c in zip(discs, disc_coords) if d.get("kind") == "dielectric_interface"]
+
+    plates = state["plates"]
+    gaps = state["gaps"]
+    ifaces = state["dielectric_interfaces"]
+
+    # Check if dielectric_interfaces maps 1-to-1 to all gap boundaries (left + interior + right per gap)
+    total_gap_bounds = sum(len(g["layers"]) + 1 for g in gaps if g["layers"])
+    align_ifaces = len(ifaces) == total_gap_bounds
+
+    # Also track per-gap kappa jumps to align jump_disc_coords when possible
+    total_kappa_jumps = sum(
+        1
+        for g in gaps
+        for l0, l1 in zip(g["layers"], g["layers"][1:])
+        if l0["relative_permittivity"] != l1["relative_permittivity"]
+    )
+    align_jumps = len(jump_disc_coords) == total_kappa_jumps
+
+    # Resolve each gap's boundary array (len(layers) + 1) using all redundant local sources
+    gap_bounds: list[list[float]] = []
+    iface_cursor = 0
+    jump_cursor = 0
+    for g_idx, g in enumerate(gaps):
+        layers = g["layers"]
+        if not layers:
+            gap_bounds.append([])
+            continue
+        bounds: list[float] = []
+        n_layers = len(layers)
+        for j in range(n_layers + 1):
+            val = None
+            if j > 0:
+                val = _opt_num(layers[j - 1], "x_local_end_m")
+            if val is None and j < n_layers:
+                val = _opt_num(layers[j], "x_local_start_m")
+            if val is None and j == 0:
+                val = _opt_num(g, "x_local_start_m")
+                if val is None and g_idx < len(plates):
+                    val = _opt_num(plates[g_idx], "x_local_m")
+                if val is None and len(plate_disc_coords) == len(plates) and g_idx < len(plate_disc_coords):
+                    val = plate_disc_coords[g_idx]
+            if val is None and j == n_layers:
+                val = _opt_num(g, "x_local_end_m")
+                if val is None and g_idx + 1 < len(plates):
+                    val = _opt_num(plates[g_idx + 1], "x_local_m")
+                if val is None and len(plate_disc_coords) == len(plates) and g_idx + 1 < len(plate_disc_coords):
+                    val = plate_disc_coords[g_idx + 1]
+            if val is None and align_ifaces:
+                val = _opt_num(ifaces[iface_cursor + j], "x_local_m")
+            is_jump = (
+                0 < j < n_layers
+                and layers[j - 1]["relative_permittivity"] != layers[j]["relative_permittivity"]
+            )
+            if is_jump:
+                if val is None and align_jumps:
+                    val = jump_disc_coords[jump_cursor]
+                jump_cursor += 1
+            if val is None:
+                global_x = layers[j - 1]["x_end_m"] if j > 0 else layers[0]["x_start_m"]
+                val = _to_coord(global_x)
+            bounds.append(val)
+        iface_cursor += n_layers + 1
+        gap_bounds.append(bounds)
+
+    # Resolve plate coordinates using plate x_local_m, adjacent gap_bounds, plate_disc_coords, then fallback
+    plate_coords: list[float] = []
+    for p_idx, p in enumerate(plates):
+        val = _opt_num(p, "x_local_m")
+        if val is None and p_idx < len(gap_bounds) and gap_bounds[p_idx]:
+            val = gap_bounds[p_idx][0]
+        if val is None and p_idx > 0 and p_idx - 1 < len(gap_bounds) and gap_bounds[p_idx - 1]:
+            val = gap_bounds[p_idx - 1][-1]
+        if val is None and len(plate_disc_coords) == len(plates):
+            val = plate_disc_coords[p_idx]
+        if val is None:
+            val = _to_coord(p["x_m"])
+        plate_coords.append(val)
+
+    # Resolve dielectric interface coordinates from aligned gap_bounds, else own x_local_m / fallback
+    flat_bounds = [b for row in gap_bounds for b in row]
+    iface_coords: list[float] = []
+    for idx, d in enumerate(ifaces):
+        val = _opt_num(d, "x_local_m")
+        if val is None and align_ifaces:
+            val = flat_bounds[idx]
+        if val is None:
+            val = _to_coord(d["coordinate_m"])
+        iface_coords.append(val)
+
+    # Keep discontinuity guide coordinates aligned with resolved plates & interior kappa jumps
+    if len(plate_disc_coords) == len(plate_coords) or align_jumps:
+        p_cur = 0
+        j_cur = 0
+        jump_resolved = [
+            gap_bounds[g_idx][j]
+            for g_idx, g in enumerate(gaps)
+            for j in range(1, len(g["layers"]))
+            if g["layers"][j - 1]["relative_permittivity"] != g["layers"][j]["relative_permittivity"]
+        ]
+        for k, d in enumerate(discs):
+            if d.get("kind") == "plate" and p_cur < len(plate_coords):
+                disc_coords[k] = plate_coords[p_cur]
+                p_cur += 1
+            elif d.get("kind") == "dielectric_interface" and align_jumps and j_cur < len(jump_resolved):
+                disc_coords[k] = jump_resolved[j_cur]
+                j_cur += 1
+
+    return {
+        "x_origin": x_origin,
+        "use_local": use_local,
+        "shifted": shifted,
+        "plate_coords": plate_coords,
+        "gap_bounds": gap_bounds,
+        "iface_coords": iface_coords,
+        "disc_coords": disc_coords,
+    }
+
+
+def _render_planar_state_svg(state: dict, coords: dict | None = None) -> str:
+    prof = state["profile"]
+    resolved = coords if coords is not None else _resolve_planar_coords(state)
+    x_origin = resolved["x_origin"]
+    use_local = resolved["use_local"]
     xs = prof["x_local_m"] if use_local else prof["x_m"]
     vs = prof["potential_v"]
     es = prof["electric_field_v_per_m"]
@@ -1363,32 +1521,21 @@ def _render_planar_state_svg(state: dict) -> str:
     def sx(x: float) -> float:
         return left + (x - x_lo) / x_span * (right - left)
 
-    def _to_plot_x(val: float) -> float:
-        if type(val) not in (int, float) or not isfinite(val):
-            raise ValueError(f"expected finite numeric coordinate, got {val!r}")
-        return float(Fraction(val) - Fraction(x_origin)) if use_local else float(val)
-
-    def plate_coord(p: dict) -> float:
-        return float(p["x_local_m"]) if (use_local and "x_local_m" in p) else _to_plot_x(p["x_m"])
-
-    def layer_span(layer: dict) -> tuple[float, float]:
-        s0 = float(layer["x_local_start_m"]) if (use_local and "x_local_start_m" in layer) else _to_plot_x(layer["x_start_m"])
-        s1 = float(layer["x_local_end_m"]) if (use_local and "x_local_end_m" in layer) else _to_plot_x(layer["x_end_m"])
-        return s0, s1
-
-    def disc_coord(disc: dict) -> float:
-        return float(disc["x_local_m"]) if (use_local and "x_local_m" in disc) else _to_plot_x(disc["x_m"])
+    plate_coords = resolved["plate_coords"]
+    gap_bounds = resolved["gap_bounds"]
+    disc_coords = resolved["disc_coords"]
 
     # 1. Cross-section schematic SVG (height 125)
     schem_parts = [
         f'<svg viewBox="0 0 {W} 125" class="chart" role="img" aria-label="1D planar conductor and dielectric schematic">',
         f'<rect x="{left}" y="22" width="{right - left}" height="74" fill="#fbfcfe" stroke="#cbd6e2"/>',
-        f'<text x="{(left + sx(plate_coord(state["plates"][0]))) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
-        f'<text x="{(sx(plate_coord(state["plates"][-1])) + right) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
+        f'<text x="{(left + sx(plate_coords[0])) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
+        f'<text x="{(sx(plate_coords[-1]) + right) / 2:.1f}" y="63" text-anchor="middle" class="muted">D=0</text>',
     ]
-    for gap in state["gaps"]:
-        for layer in gap["layers"]:
-            lx0, lx1 = layer_span(layer)
+    for g_idx, gap in enumerate(state["gaps"]):
+        bounds = gap_bounds[g_idx]
+        for l_idx, layer in enumerate(gap["layers"]):
+            lx0, lx1 = bounds[l_idx], bounds[l_idx + 1]
             x0, x1 = sx(lx0), sx(lx1)
             fill = _layer_fill(layer["relative_permittivity"])
             schem_parts.append(
@@ -1400,8 +1547,8 @@ def _render_planar_state_svg(state: dict) -> str:
                     f'<text x="{(x0 + x1) / 2:.1f}" y="63" text-anchor="middle" class="lbl">'
                     f'κ={_fmt(layer["relative_permittivity"])}</text>'
                 )
-    for plate in state["plates"]:
-        px = sx(plate_coord(plate))
+    for p_idx, plate in enumerate(state["plates"]):
+        px = sx(plate_coords[p_idx])
         schem_parts.append(f'<line x1="{px:.2f}" y1="16" x2="{px:.2f}" y2="102" stroke="#2c4459" stroke-width="4"/>')
         schem_parts.append(
             f'<text x="{px:.1f}" y="13" text-anchor="middle" class="plate-lbl">{escape(str(plate["plate_id"]))}</text>'
@@ -1436,8 +1583,8 @@ def _render_planar_state_svg(state: dict) -> str:
             parts.append(f'<line x1="{left}" y1="{py:.2f}" x2="{right}" y2="{py:.2f}" stroke="#e3eaf1"/>')
             parts.append(f'<text x="{left - 7}" y="{py + 4:.2f}" text-anchor="end" class="muted">{_fmt(yv)}</text>')
         # Vertical guides at plates and dielectric interfaces
-        for disc in prof["discontinuities"]:
-            px = sx(disc_coord(disc))
+        for disc, dc in zip(prof["discontinuities"], disc_coords):
+            px = sx(dc)
             stroke = "#4d6478" if disc["kind"] == "plate" else "#0d7c75"
             dash = "3,3" if disc["kind"] == "plate" else "5,3"
             parts.append(
@@ -1522,44 +1669,31 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
 </section>""")
 
     for state in record["states"]:
-        svgs = _render_planar_state_svg(state)
-        raw_origin = state.get("x_origin_m", 0.0)
-        if type(raw_origin) not in (int, float) or not isfinite(raw_origin):
-            raise ValueError(f"expected finite numeric x_origin_m, got {raw_origin!r}")
-        x_origin = float(raw_origin)
-        shifted = "x_local_m" in state.get("profile", {}) and x_origin != 0.0
+        coords = _resolve_planar_coords(state)
+        svgs = _render_planar_state_svg(state, coords=coords)
+        x_origin = coords["x_origin"]
+        shifted = coords["shifted"]
         coord_col = "x − x₀ (m)" if shifted else "x (m)"
         span_col = "Span x − x₀ (m)" if shifted else "Span (m)"
         origin_meta = f" · Origin x₀ = {_fmt_exact(x_origin)} m" if shifted else ""
 
-        def _local_fallback(val: float) -> float:
-            if type(val) not in (int, float) or not isfinite(val):
-                raise ValueError(f"expected finite numeric value, got {val!r}")
-            return float(Fraction(val) - Fraction(x_origin)) if shifted else float(val)
-
         plate_rows = "".join(
             f"<tr><td>{escape(str(p['plate_id']))}</td>"
-            f"<td>{_fmt(p['x_local_m'] if (shifted and 'x_local_m' in p) else _local_fallback(p['x_m']))}</td>"
+            f"<td>{_fmt(px)}</td>"
             f"<td>{_fmt(p['potential_v'])}</td><td>{_fmt(p['net_charge_c'], scale=1e9)}</td>"
             f"<td>{_fmt(p['left_sigma_c_per_m2'], scale=1e9)}</td>"
             f"<td>{_fmt(p['right_sigma_c_per_m2'], scale=1e9)}</td></tr>"
-            for p in state["plates"]
+            for p, px in zip(state["plates"], coords["plate_coords"])
         )
         layer_rows_list = []
-        derived_iface_locals: list[float | None] = []
-        for g in state["gaps"]:
+        for g_idx, g in enumerate(state["gaps"]):
             if not _is_int(g["gap_index"]):
                 raise ValueError("gap_index must be an integer")
-            layers = g["layers"]
-            if layers:
-                derived_iface_locals.append(layers[0].get("x_local_start_m"))
-                for l in layers:
-                    derived_iface_locals.append(l.get("x_local_end_m"))
-            for l in layers:
+            bounds = coords["gap_bounds"][g_idx]
+            for l_idx, l in enumerate(g["layers"]):
                 if not _is_int(l["layer_index"]):
                     raise ValueError("layer_index must be an integer")
-                s0 = l["x_local_start_m"] if (shifted and "x_local_start_m" in l) else _local_fallback(l["x_start_m"])
-                s1 = l["x_local_end_m"] if (shifted and "x_local_end_m" in l) else _local_fallback(l["x_end_m"])
+                s0, s1 = bounds[l_idx], bounds[l_idx + 1]
                 layer_rows_list.append(
                     f"<tr><td>{escape(str(g['gap_index']))}</td><td>{escape(str(l['layer_index']))}</td>"
                     f"<td>[{_fmt(s0)}, {_fmt(s1)}]</td>"
@@ -1571,14 +1705,13 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
         layer_rows = "".join(layer_rows_list)
         iface_section = ""
         if state["dielectric_interfaces"]:
-            align_derived = shifted and len(derived_iface_locals) == len(state["dielectric_interfaces"])
             iface_rows = "".join(
                 f"<tr><td>{escape(str(d['kind']))}</td>"
-                f"<td>{_fmt(d['x_local_m'] if (shifted and 'x_local_m' in d) else (derived_iface_locals[idx] if (align_derived and derived_iface_locals[idx] is not None) else _local_fallback(d['coordinate_m'])))}</td>"
+                f"<td>{_fmt(ic)}</td>"
                 f"<td>{_fmt(d['left_kappa'])} → {_fmt(d['right_kappa'])}</td>"
                 f"<td>{_fmt(d['sigma_bound_c_per_m2'], scale=1e9)}</td>"
                 f"<td>{_fmt(d['total_bound_charge_c'], scale=1e9)}</td></tr>"
-                for idx, d in enumerate(state["dielectric_interfaces"])
+                for d, ic in zip(state["dielectric_interfaces"], coords["iface_coords"])
             )
             iface_section = f"""
   <h3>Bound Dielectric Interface Charges</h3>

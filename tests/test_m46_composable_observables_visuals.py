@@ -850,7 +850,8 @@ def test_m46_sol_v2_reproducers():
     assert len(plate_xs) == 2
     assert all(78.0 <= px <= 732.0 for px in plate_xs)
 
-    # Two-gap 1-ULP stack: omitting one layer endpoint in gap 1 still recovers gap 0 midpoint exactly
+    # Two-gap 1-ULP stack: omitting interface x_local_m, gap 1 layer 0 x_local_end_m, AND its guide x_local_m
+    # still recovers exact gap 1 midpoint (1.5 * gap_w) from adjacent layer 1 x_local_start_m and profile break
     p_2gap = PlanarStackProblem(
         ("P0", "P1", "P2"),
         (x0, x0 + gap_w, x0 + 2.0 * gap_w),
@@ -870,10 +871,18 @@ def test_m46_sol_v2_reproducers():
     rec_2gap = sample_planar_stack_view(p_2gap, samples_per_layer=3)
     for d in rec_2gap["states"][0]["dielectric_interfaces"]:
         d.pop("x_local_m", None)
-    rec_2gap["states"][0]["gaps"][1]["layers"][1].pop("x_local_end_m", None)
+    rec_2gap["states"][0]["gaps"][1]["layers"][0].pop("x_local_end_m", None)
+    for disc in rec_2gap["states"][0]["profile"]["discontinuities"]:
+        if disc["kind"] == "dielectric_interface":
+            disc.pop("x_local_m", None)
     html_2gap = render_planar_stack_html(rec_2gap, title="Two-gap partial")
     iface_2gap = html_2gap.split("Bound Dielectric Interface Charges")[1].split("</table>")[0]
     assert f"<td>{gap_w / 2.0:.4g}</td>" in iface_2gap
+    assert f"<td>{1.5 * gap_w:.4g}</td>" in iface_2gap
+    # Schematic layer rects in gap 1 must have equal widths (not doubled)
+    rect_widths = [float(m) for m in re.findall(r'<rect x="[^"]+" y="22" width="([^"]+)" height="74" fill="[^"]+" stroke="#7ea69f"', html_2gap)]
+    assert len(rect_widths) == 4
+    assert all(isclose(w, rect_widths[0], rel_tol=1e-2) for w in rect_widths)
 
     # Non-numeric x_origin_m raises ValueError cleanly (not TypeError)
     bad_orig = copy.deepcopy(rec_um)
