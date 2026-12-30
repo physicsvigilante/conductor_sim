@@ -548,6 +548,145 @@ def _solve_cylindrical_stack(
     ) = _build_cylindrical_coupling(problem)
 
     q_axis_dec = Fraction(str(problem.axial_line_charge_c_per_m)) * Fraction(str(problem.length_m))
+
+    def _assemble_solution(state: _State) -> CylindricalStackSolution:
+        results = []
+        for cond, v, q, q_in, q_out in zip(
+            conductors, state.voltages, state.charges, state.left_faces, state.right_faces
+        ):
+            r_in_f = Fraction(cond.inner_radius_m)
+            r_out_f = Fraction(cond.outer_radius_m)
+            sigma_in = (
+                None
+                if r_in_f == _ZERO
+                else _representable(q_in / (two_pi_l * r_in_f), "inner surface density")
+            )
+            sigma_out = _representable(q_out / (two_pi_l * r_out_f), "outer surface density")
+            results.append(
+                CylindricalConductorResult(
+                    conductor_id=cond.conductor_id,
+                    potential_v=_representable(v, "conductor potential"),
+                    net_charge_c=_representable(q, "conductor charge"),
+                    linear_charge_density_c_per_m=_representable(q / length_f, "linear charge density"),
+                    inner_face_charge_c=_representable(q_in, "inner-face charge"),
+                    outer_face_charge_c=_representable(q_out, "outer-face charge"),
+                    inner_sigma_c_per_m2=sigma_in,
+                    outer_sigma_c_per_m2=sigma_out,
+                )
+            )
+
+        gap_q_exact = state.right_faces[:-1]
+        gap_enclosed = tuple(_representable(q, "gap enclosed charge") for q in gap_q_exact)
+        gap_lambdas = tuple(_representable(q / length_f, "gap linear charge density") for q in gap_q_exact)
+
+        layer_fields: list[CylindricalLayerField] = []
+        interfaces: list[DielectricInterfaceCharge] = []
+        violations: list[str] = []
+
+        for g, (q_enc, sublayers) in enumerate(zip(gap_q_exact, gap_sublayers)):
+            for idx, (lo, hi, kappa, _ln_r, _s_layer, bd_exact) in enumerate(sublayers):
+                d_in = q_enc / (two_pi_l * lo)
+                d_out = q_enc / (two_pi_l * hi)
+                eps_layer = eps0 * kappa
+                e_in = q_enc / (two_pi_eps0_l * kappa * lo)
+                e_out = q_enc / (two_pi_eps0_l * kappa * hi)
+                e_max = abs(e_in)
+                pol_factor = 1 - eps0 / eps_layer
+                p_in = pol_factor * d_in
+                p_out = pol_factor * d_out
+
+                if bd_exact is not None:
+                    margin_f, exceeds = _safe_breakdown_margin(bd_exact, e_max, "breakdown field margin")
+                    if exceeds:
+                        violations.append(f"gap{g}:layer{idx}")
+                    bd_f: float | None = float(bd_exact)
+                else:
+                    bd_f = None
+                    margin_f = None
+                    exceeds = False
+
+                layer_fields.append(
+                    CylindricalLayerField(
+                        gap_index=g,
+                        layer_index=idx,
+                        r_inner_m=_representable(lo, "layer inner radius"),
+                        r_outer_m=_representable(hi, "layer outer radius"),
+                        relative_permittivity=_representable(kappa, "relative permittivity"),
+                        inner_displacement_c_per_m2=_representable(d_in, "inner displacement"),
+                        outer_displacement_c_per_m2=_representable(d_out, "outer displacement"),
+                        inner_electric_field_v_per_m=_representable(e_in, "inner electric field"),
+                        outer_electric_field_v_per_m=_representable(e_out, "outer electric field"),
+                        max_field_magnitude_v_per_m=_representable(e_max, "peak layer electric field"),
+                        inner_polarization_c_per_m2=_representable(p_in, "inner polarization"),
+                        outer_polarization_c_per_m2=_representable(p_out, "outer polarization"),
+                        breakdown_field_v_per_m=bd_f,
+                        breakdown_margin_v_per_m=margin_f,
+                        exceeds_breakdown=exceeds,
+                    )
+                )
+
+            if problem.gap_layers is not None:
+                r0, _, k0, *_ = sublayers[0]
+                q_b0 = -(1 - 1 / k0) * q_enc
+                interfaces.append(
+                    DielectricInterfaceCharge(
+                        "gap",
+                        g,
+                        _representable(r0, "interface radius"),
+                        "conductor_outer",
+                        None,
+                        float(k0),
+                        _representable(q_b0 / (two_pi_l * r0), "bound surface density"),
+                        _representable(q_b0, "bound face charge"),
+                    )
+                )
+                for idx in range(len(sublayers) - 1):
+                    _, r_if, k1, *_ = sublayers[idx]
+                    k2 = sublayers[idx + 1][2]
+                    q_bif = (1 / k2 - 1 / k1) * q_enc
+                    interfaces.append(
+                        DielectricInterfaceCharge(
+                            "gap",
+                            g,
+                            _representable(r_if, "interface radius"),
+                            "dielectric_interface",
+                            float(k1),
+                            float(k2),
+                            _representable(q_bif / (two_pi_l * r_if), "bound surface density"),
+                            _representable(q_bif, "bound interface charge"),
+                        )
+                    )
+                _, r_end, kl, *_ = sublayers[-1]
+                q_bl = (1 - 1 / kl) * q_enc
+                interfaces.append(
+                    DielectricInterfaceCharge(
+                        "gap",
+                        g,
+                        _representable(r_end, "interface radius"),
+                        "conductor_inner",
+                        float(kl),
+                        None,
+                        _representable(q_bl / (two_pi_l * r_end), "bound surface density"),
+                        _representable(q_bl, "bound face charge"),
+                    )
+                )
+
+        return CylindricalStackSolution(
+            problem=problem,
+            conductor_results=tuple(results),
+            gap_enclosed_charges_c=gap_enclosed,
+            gap_linear_charge_densities_c_per_m=gap_lambdas,
+            gap_layer_fields=tuple(layer_fields),
+            dielectric_interfaces=tuple(interfaces),
+            breakdown_violations=tuple(violations),
+            _state=state,
+            _length_exact=length_f,
+            _two_pi_eps0_l=two_pi_eps0_l,
+            _two_pi_eps_bg=two_pi_eps_bg,
+            _lambda_axis_exact=lambda_axis,
+            _gap_sublayers=gap_sublayers,
+        )
+
     if fixed_voltages is not None:
         left_f, right_f = coupling.face_charges(fixed_voltages)
         state = _State(
@@ -557,155 +696,34 @@ def _solve_cylindrical_stack(
             right_f,
             tuple(a + b for a, b in zip(left_f, right_f)),
         )
-    else:
-        state = _solve_coupling(
-            coupling,
-            problem.conductor_ids,
-            problem.groups,
-            reference=problem.voltage_reference,
-            initial_charges=initial_charges,
-            reference_type=CylindricalVoltageReference,
-            stack_label="cylindrical",
-            decimal_required_total=-q_axis_dec,
-            conserved_fixed_groups=conserved_fixed_groups,
-        )
+        return _assemble_solution(state)
 
-    results = []
-    for cond, v, q, q_in, q_out in zip(
-        conductors, state.voltages, state.charges, state.left_faces, state.right_faces
-    ):
-        r_in_f = Fraction(cond.inner_radius_m)
-        r_out_f = Fraction(cond.outer_radius_m)
-        sigma_in = (
-            None
-            if r_in_f == _ZERO
-            else _representable(q_in / (two_pi_l * r_in_f), "inner surface density")
-        )
-        sigma_out = _representable(q_out / (two_pi_l * r_out_f), "outer surface density")
-        results.append(
-            CylindricalConductorResult(
-                conductor_id=cond.conductor_id,
-                potential_v=_representable(v, "conductor potential"),
-                net_charge_c=_representable(q, "conductor charge"),
-                linear_charge_density_c_per_m=_representable(q / length_f, "linear charge density"),
-                inner_face_charge_c=_representable(q_in, "inner-face charge"),
-                outer_face_charge_c=_representable(q_out, "outer-face charge"),
-                inner_sigma_c_per_m2=sigma_in,
-                outer_sigma_c_per_m2=sigma_out,
-            )
-        )
-
-    gap_q_exact = state.right_faces[:-1]
-    gap_enclosed = tuple(_representable(q, "gap enclosed charge") for q in gap_q_exact)
-    gap_lambdas = tuple(_representable(q / length_f, "gap linear charge density") for q in gap_q_exact)
-
-    layer_fields: list[CylindricalLayerField] = []
-    interfaces: list[DielectricInterfaceCharge] = []
-    violations: list[str] = []
-
-    for g, (q_enc, sublayers) in enumerate(zip(gap_q_exact, gap_sublayers)):
-        for idx, (lo, hi, kappa, _ln_r, _s_layer, bd_exact) in enumerate(sublayers):
-            d_in = q_enc / (two_pi_l * lo)
-            d_out = q_enc / (two_pi_l * hi)
-            eps_layer = eps0 * kappa
-            e_in = q_enc / (two_pi_eps0_l * kappa * lo)
-            e_out = q_enc / (two_pi_eps0_l * kappa * hi)
-            e_max = abs(e_in)
-            pol_factor = 1 - eps0 / eps_layer
-            p_in = pol_factor * d_in
-            p_out = pol_factor * d_out
-
-            if bd_exact is not None:
-                margin_f, exceeds = _safe_breakdown_margin(bd_exact, e_max, "breakdown field margin")
-                if exceeds:
-                    violations.append(f"gap{g}:layer{idx}")
-                bd_f: float | None = float(bd_exact)
-            else:
-                bd_f = None
-                margin_f = None
-                exceeds = False
-
-            layer_fields.append(
-                CylindricalLayerField(
-                    gap_index=g,
-                    layer_index=idx,
-                    r_inner_m=_representable(lo, "layer inner radius"),
-                    r_outer_m=_representable(hi, "layer outer radius"),
-                    relative_permittivity=_representable(kappa, "relative permittivity"),
-                    inner_displacement_c_per_m2=_representable(d_in, "inner displacement"),
-                    outer_displacement_c_per_m2=_representable(d_out, "outer displacement"),
-                    inner_electric_field_v_per_m=_representable(e_in, "inner electric field"),
-                    outer_electric_field_v_per_m=_representable(e_out, "outer electric field"),
-                    max_field_magnitude_v_per_m=_representable(e_max, "peak layer electric field"),
-                    inner_polarization_c_per_m2=_representable(p_in, "inner polarization"),
-                    outer_polarization_c_per_m2=_representable(p_out, "outer polarization"),
-                    breakdown_field_v_per_m=bd_f,
-                    breakdown_margin_v_per_m=margin_f,
-                    exceeds_breakdown=exceeds,
-                )
-            )
-
-        if problem.gap_layers is not None:
-            r0, _, k0, *_ = sublayers[0]
-            q_b0 = -(1 - 1 / k0) * q_enc
-            interfaces.append(
-                DielectricInterfaceCharge(
-                    "gap",
-                    g,
-                    _representable(r0, "interface radius"),
-                    "conductor_outer",
-                    None,
-                    float(k0),
-                    _representable(q_b0 / (two_pi_l * r0), "bound surface density"),
-                    _representable(q_b0, "bound face charge"),
-                )
-            )
-            for idx in range(len(sublayers) - 1):
-                _, r_if, k1, *_ = sublayers[idx]
-                k2 = sublayers[idx + 1][2]
-                q_bif = (1 / k2 - 1 / k1) * q_enc
-                interfaces.append(
-                    DielectricInterfaceCharge(
-                        "gap",
-                        g,
-                        _representable(r_if, "interface radius"),
-                        "dielectric_interface",
-                        float(k1),
-                        float(k2),
-                        _representable(q_bif / (two_pi_l * r_if), "bound surface density"),
-                        _representable(q_bif, "bound interface charge"),
-                    )
-                )
-            _, r_end, kl, *_ = sublayers[-1]
-            q_bl = (1 - 1 / kl) * q_enc
-            interfaces.append(
-                DielectricInterfaceCharge(
-                    "gap",
-                    g,
-                    _representable(r_end, "interface radius"),
-                    "conductor_inner",
-                    float(kl),
-                    None,
-                    _representable(q_bl / (two_pi_l * r_end), "bound surface density"),
-                    _representable(q_bl, "bound face charge"),
-                )
-            )
-
-    return CylindricalStackSolution(
-        problem=problem,
-        conductor_results=tuple(results),
-        gap_enclosed_charges_c=gap_enclosed,
-        gap_linear_charge_densities_c_per_m=gap_lambdas,
-        gap_layer_fields=tuple(layer_fields),
-        dielectric_interfaces=tuple(interfaces),
-        breakdown_violations=tuple(violations),
-        _state=state,
-        _length_exact=length_f,
-        _two_pi_eps0_l=two_pi_eps0_l,
-        _two_pi_eps_bg=two_pi_eps_bg,
-        _lambda_axis_exact=lambda_axis,
-        _gap_sublayers=gap_sublayers,
+    modes = (
+        ("proportional", "quadratic", "equal", "tied_max")
+        if (initial_charges is None and lambda_axis != _ZERO)
+        else ("proportional",)
     )
+    first_exc: UnsupportedProblem | None = None
+    for mode in modes:
+        try:
+            state = _solve_coupling(
+                coupling,
+                problem.conductor_ids,
+                problem.groups,
+                reference=problem.voltage_reference,
+                initial_charges=initial_charges,
+                reference_type=CylindricalVoltageReference,
+                stack_label="cylindrical",
+                decimal_required_total=-q_axis_dec,
+                conserved_fixed_groups=conserved_fixed_groups,
+                cavity_balance_mode=mode,
+            )
+            return _assemble_solution(state)
+        except UnsupportedProblem as exc:
+            if first_exc is None:
+                first_exc = exc
+    assert first_exc is not None
+    raise first_exc
 
 
 def solve_cylindrical_stack(problem: CylindricalStackProblem) -> CylindricalStackSolution:

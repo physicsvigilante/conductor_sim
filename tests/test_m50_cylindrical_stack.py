@@ -1171,3 +1171,43 @@ class TestSolV4RegressionProbes:
             assert sol.conductor_result("a").net_charge_c == -9 * u
             assert sol.conductor_result("b").net_charge_c == -u
             assert sol.gap_linear_charge_densities_c_per_m == (u,)
+
+    def test_v8_subnormal_surface_density_and_half_ulp_tie_preserve_authored_charges(self):
+        from math import ulp
+
+        u = ulp(0.0)
+        # v8 P2 #1: (-u, -9*u) with L=1.375, r_b_in=2.0, axial=7*u keeps inner surface density representable
+        shells1 = (ConcentricConductor("a", 0.5, 1.0), ConcentricConductor("b", 2.0, 3.0))
+        groups1 = (
+            ConductorGroup(("a",), FixedNetCharge(-u)),
+            ConductorGroup(("b",), FixedNetCharge(-9 * u)),
+        )
+        for order in (groups1, groups1[::-1]):
+            sol1 = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells1, 1.375, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=7 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert sol1.conductor_result("a").net_charge_c == -u
+            assert sol1.conductor_result("b").net_charge_c == -9 * u
+            assert sol1.conductor_result("b").inner_sigma_c_per_m2 == -u
+
+        # v8 P2 #2: (-15*u, -u) with L=1.9375, axial=8*u (exact 15.5*u) preserves both authored charges
+        shells2 = (ConcentricConductor("a", 0.01, 0.02), ConcentricConductor("b", 0.03, 0.04))
+        groups2 = (
+            ConductorGroup(("a",), FixedNetCharge(-15 * u)),
+            ConductorGroup(("b",), FixedNetCharge(-u)),
+        )
+        for order in (groups2, groups2[::-1]):
+            sol2 = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells2, 1.9375, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=8 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert sol2.conductor_result("a").net_charge_c == -15 * u
+            assert sol2.conductor_result("b").net_charge_c == -u
+            assert sol2.conductor_result("b").linear_charge_density_c_per_m == -u

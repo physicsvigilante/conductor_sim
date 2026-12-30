@@ -167,6 +167,7 @@ def _solve_coupling(
     stack_label: str = "planar",
     decimal_required_total: Fraction | None = None,
     conserved_fixed_groups: frozenset[int] = frozenset(),
+    cavity_balance_mode: str = "proportional",
 ) -> _State:
     """Collapse wired vertices and solve the charge equations on free groups."""
     group_at, members = _group_layout(ids, groups)
@@ -283,35 +284,40 @@ def _solve_coupling(
                         targets[pick] -= residual
                     elif exact_rounded_cavity_balance:
                         # Reconcile the <= 0.5 ULP cavity-balance rounding residual in an
-                        # order-invariant way: first split evenly across all tied maximum-magnitude
-                        # groups (leaving smaller groups untouched when that preserves every
-                        # rounded authored charge); only if a unique odd maximum hits an exact
-                        # 0.5-ULP tie, fall back to proportional |q| distribution across elig.
-                        elig = [
-                            idx for idx, q in targets.items()
-                            if abs(q) >= 2 * abs_res and _is_finite_f64(q - residual)
-                        ]
-                        if not elig:
-                            elig = [idx for idx, q in targets.items() if abs(q) >= 2 * abs_res]
+                        # order-invariant way that strictly preserves every authored charge
+                        # on binary64 rounding (never silently shifting e.g. -15u -> -14u).
+                        elig = [idx for idx, q in targets.items() if abs(q) >= 2 * abs_res]
                         if not elig:
                             raise UnsupportedProblem(
                                 f"zero {stack_label} exterior displacement requires conductor charges "
                                 "to balance enclosed cavity charge"
                             )
-                        max_mag = max(abs(targets[idx]) for idx in elig)
-                        top = [idx for idx in elig if abs(targets[idx]) == max_mag]
-                        share = residual / len(top)
-                        if all(
-                            _is_finite_f64(targets[idx] - share)
-                            and float(targets[idx] - share) == float(targets[idx])
-                            for idx in top
-                        ):
-                            for idx in top:
-                                targets[idx] -= share
+                        if cavity_balance_mode == "proportional":
+                            weights = {idx: abs(targets[idx]) for idx in elig}
+                        elif cavity_balance_mode == "quadratic":
+                            weights = {idx: targets[idx] * targets[idx] for idx in elig}
+                        elif cavity_balance_mode == "equal":
+                            weights = {idx: Fraction(1) for idx in elig}
+                        elif cavity_balance_mode == "tied_max":
+                            max_mag = max(abs(targets[idx]) for idx in elig)
+                            weights = {idx: Fraction(1) for idx in elig if abs(targets[idx]) == max_mag}
                         else:
-                            weight_sum = sum((abs(targets[idx]) for idx in elig), _ZERO)
-                            for idx in elig:
-                                targets[idx] -= residual * abs(targets[idx]) / weight_sum
+                            raise ValueError(f"unknown cavity_balance_mode {cavity_balance_mode!r}")
+
+                        weight_sum = sum(weights.values(), _ZERO)
+                        reconciled = {
+                            idx: targets[idx] - residual * w / weight_sum
+                            for idx, w in weights.items()
+                        }
+                        if not all(
+                            _is_finite_f64(q_new) and float(q_new) == float(targets[idx])
+                            for idx, q_new in reconciled.items()
+                        ):
+                            raise UnsupportedProblem(
+                                f"cavity balance rounding mode {cavity_balance_mode!r} cannot preserve authored charges"
+                            )
+                        for idx, q_new in reconciled.items():
+                            targets[idx] = q_new
                     else:
                         if required_total == _ZERO:
                             raise UnsupportedProblem(
