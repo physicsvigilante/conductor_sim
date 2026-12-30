@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from fractions import Fraction
-from math import ulp
+from math import nextafter, ulp
 from types import MappingProxyType
 
 from .model import FixedNetCharge, FixedPotential, Grounded
@@ -442,7 +442,12 @@ def _block_initial_energy_and_charges(
                     q_exact = dec
                 else:
                     max_abs = max((abs(block.initial_charges_c[cid]) for cid in ids), default=0.0)
-                    if not (max_abs > 0.0 and abs(total) <= Fraction(len(ids) * ulp(max_abs))):
+                    if max_abs > 0.0 and abs(total) <= Fraction(len(ids) * ulp(max_abs)):
+                        idx_max = max(range(len(ids)), key=lambda j: abs(q_exact[j]))
+                        q_exact = tuple(
+                            q - total if j == idx_max else q for j, q in enumerate(q_exact)
+                        )
+                    else:
                         raise UnsupportedProblem(
                             f"planar block {block.block_id!r} initial_charges_c must sum to zero"
                         )
@@ -902,7 +907,12 @@ def _solve_network_core(
         stack = block.stack
         if isinstance(stack, PlanarStackProblem):
             v_blk = tuple(node_v_exact[block.terminal_nodes[pid]] for pid in stack.plate_ids)
-            sol_blk = _solve_planar_stack(stack, fixed_voltages=v_blk)
+            solved_groups = tuple(
+                ConductorGroup((pid,), FixedPotential(_representable(v, "plate potential")))
+                for pid, v in zip(stack.plate_ids, v_blk)
+            )
+            solved_stack = replace(stack, groups=solved_groups, voltage_reference=None)
+            sol_blk = _solve_planar_stack(solved_stack, fixed_voltages=v_blk)
             q_blk = sol_blk._state.charges
             for pid, q_p in zip(stack.plate_ids, q_blk):
                 node_q_exact[block.terminal_nodes[pid]] += q_p
@@ -910,7 +920,12 @@ def _solve_network_core(
             assert block.infinity_node is not None
             v_inf = node_v_exact[block.infinity_node]
             v_blk = tuple(node_v_exact[block.terminal_nodes[cid]] - v_inf for cid in stack.conductor_ids)
-            sol_blk = _solve_spherical_stack(stack, fixed_voltages=v_blk)
+            solved_groups = tuple(
+                ConductorGroup((cid,), FixedPotential(_representable(v, "conductor potential")))
+                for cid, v in zip(stack.conductor_ids, v_blk)
+            )
+            solved_stack = replace(stack, groups=solved_groups)
+            sol_blk = _solve_spherical_stack(solved_stack, fixed_voltages=v_blk)
             q_blk = sol_blk._state.charges
             for cid, q_c in zip(stack.conductor_ids, q_blk):
                 node_q_exact[block.terminal_nodes[cid]] += q_c
@@ -1094,7 +1109,26 @@ def equivalent_capacitance_f(problem: CapacitiveNetworkProblem, node_a: str, nod
 
 
 def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, node_b: str) -> float:
-    """Compute exact maximum safe DC voltage across ``(node_a, node_b)`` respecting all breakdown limits."""
+    """Compute exact maximum safe DC voltage across ``(node_a, node_b)`` for an uncharged passive network.
+
+    Returns the largest binary64 float ``<=`` the exact rational breakdown limit so solving at
+    the returned voltage never exceeds any branch's ``breakdown_voltage_v``.
+    """
+    if type(problem) is not CapacitiveNetworkProblem:
+        raise UnsupportedProblem("expected a CapacitiveNetworkProblem")
+    has_precharge = (
+        any(c.initial_charge_c != 0.0 for c in problem.capacitors)
+        or any(
+            b.initial_charges_c is not None and any(q != 0.0 for q in b.initial_charges_c.values())
+            for b in problem.blocks
+        )
+        or any(q != 0.0 for q in problem.node_initial_charges_c.values())
+    )
+    if has_precharge:
+        raise UnsupportedProblem(
+            "max_safe_terminal_voltage_v requires an initially uncharged passive network; "
+            "precharged networks have asymmetric +/- breakdown limits"
+        )
     sol, _ = _passive_unit_excitation(problem, node_a, node_b)
     if sol is None:
         raise UnsupportedProblem("terminals are disconnected; safe terminal voltage is unbounded by the network")
@@ -1109,7 +1143,11 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
         raise UnsupportedProblem(
             "no voltage-stressed capacitor between the terminals specifies breakdown_voltage_v"
         )
-    return _representable(min(limits), "maximum safe terminal voltage")
+    v_exact = min(limits)
+    v_float = _representable(v_exact, "maximum safe terminal voltage")
+    if Fraction(v_float) > v_exact:
+        v_float = nextafter(v_float, 0.0)
+    return v_float
 
 
 def switch_capacitive_network(
@@ -1266,7 +1304,7 @@ def quasistatic_network_transition(
             ids = blk.stack.plate_ids if isinstance(blk.stack, PlanarStackProblem) else blk.stack.conductor_ids
             before_q = before._block_charges_exact[blk.block_id]
             for cid, q_ex in zip(ids, before_q):
-                if blk.initial_charges_c[cid] != 0.0 and blk.initial_charges_c[cid] != float(q_ex):
+                if blk.initial_charges_c[cid] != float(q_ex):
                     raise UnsupportedProblem(
                         f"quasistatic_network_transition conserves charges from before; "
                         f"omit conflicting initial_charges_c on block {blk.block_id!r}"

@@ -258,10 +258,19 @@ def render_capacitive_network_html(record: dict, *, title: str = "Capacitive Net
 </section>""")
 
     for state in record["states"]:
+        gnd_transfers = state.get("ground_pin_transfers_c", {})
+
+        def _gnd_cell(node_info: dict) -> str:
+            if not node_info["grounded"]:
+                return "—"
+            val = gnd_transfers.get(node_info["node"])
+            return "indeterminate (merged)" if val is None else _fmt(val, scale=1e6)
+
         node_rows = "".join(
             f"<tr><td>{escape(str(n['node']))}</td><td>{_fmt(n['potential_v'])}</td>"
             f"<td>{_fmt(n['net_charge_c'], scale=1e6)}</td>"
-            f"<td>{'ground' if n['grounded'] else ('gauge ref' if n['voltage_reference'] else 'floating')}</td></tr>"
+            f"<td>{'ground' if n['grounded'] else ('gauge ref' if n['voltage_reference'] else 'floating')}</td>"
+            f"<td>{_gnd_cell(n)}</td></tr>"
             for n in state["nodes"]
         )
         cap_rows = "".join(
@@ -316,6 +325,21 @@ def render_capacitive_network_html(record: dict, *, title: str = "Capacitive Net
     <thead><tr><th>ID</th><th>Terminals</th><th>V (V)</th><th>ΔQ delivered (µC)</th><th>W_battery (J)</th></tr></thead>
     <tbody>{src_rows}</tbody>
   </table>"""
+        sw_section = ""
+        if state["switches"]:
+            sw_rows = "".join(
+                f"<tr><td>{escape(str(sw['switch_id']))}</td>"
+                f"<td>{escape(str(sw['node_a']))} → {escape(str(sw['node_b']))}</td>"
+                f"<td>{'closed' if sw['closed'] else 'open'}</td>"
+                f"<td>{'indeterminate (loop)' if sw.get('charge_transferred_c') is None else _fmt(sw.get('charge_transferred_c'), scale=1e6)}</td></tr>"
+                for sw in state["switches"]
+            )
+            sw_section = f"""
+  <h3>Ideal Switches</h3>
+  <table>
+    <thead><tr><th>ID</th><th>Terminals (a → b)</th><th>State</th><th>Charge a → b (µC)</th></tr></thead>
+    <tbody>{sw_rows}</tbody>
+  </table>"""
         sw_meta = (
             " · Switches: "
             + ", ".join(f"{sw['switch_id']}={'closed' if sw['closed'] else 'open'}" for sw in state["switches"])
@@ -335,12 +359,13 @@ def render_capacitive_network_html(record: dict, *, title: str = "Capacitive Net
   {_energy_bar_svg(state)}
   <h3>Nodes</h3>
   <table>
-    <thead><tr><th>Node</th><th>V (V)</th><th>Net Charge (µC)</th><th>Role</th></tr></thead>
+    <thead><tr><th>Node</th><th>V (V)</th><th>Net Charge (µC)</th><th>Role</th><th>To Ground (µC)</th></tr></thead>
     <tbody>{node_rows}</tbody>
   </table>
   {cap_section}
   {blk_section}
   {src_section}
+  {sw_section}
 </section>""")
 
     return f"""<!DOCTYPE html>

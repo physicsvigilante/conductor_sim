@@ -585,3 +585,124 @@ def test_m47_explicit_refusals():
                 ground_nodes=("gnd",),
             ),
         )
+
+
+def test_m47_sol_v1_reproducers():
+    # 1a. max_safe_terminal_voltage_v refuses precharged networks
+    p_pre = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C1", "a", "m", 1e-6, initial_charge_c=-10e-6),
+            CapacitorBranch("C2", "m", "b", 1e-6, breakdown_voltage_v=10.0),
+        )
+    )
+    with pytest.raises(UnsupportedProblem, match="uncharged"):
+        max_safe_terminal_voltage_v(p_pre, "a", "b")
+
+    # 1b. max_safe_terminal_voltage_v rounds DOWN so solving at returned V never trips breakdown
+    p_frac = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C1", "a", "m", 2e-6, breakdown_voltage_v=1.0),
+            CapacitorBranch("C2", "m", "b", 3e-6),
+        )
+    )
+    v_safe = max_safe_terminal_voltage_v(p_frac, "a", "b")
+    assert v_safe <= 5.0 / 3.0
+    sol_safe = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            capacitors=p_frac.capacitors,
+            sources=(VoltageSource("V", "a", "b", v_safe),),
+            ground_nodes=("b",),
+        )
+    )
+    assert sol_safe.breakdown_violations == ()
+    assert sol_safe.capacitor_result("C1").exceeds_breakdown is False
+
+    # 2. Embedded stack solution updates its problem.groups to solved voltages so no-op transition gives 0 work
+    pl = PlanarStackProblem(
+        ("L", "R"),
+        (0.0, 0.01),
+        0.05,
+        (ConductorGroup(("L",), Grounded()), ConductorGroup(("R",), Grounded())),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+    )
+    net_sol = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("P", pl, {"L": "nL", "R": "nR"}),),
+            sources=(VoltageSource("V", "nL", "nR", 100.0),),
+            ground_nodes=("nR",),
+        )
+    )
+    b_sol = net_sol.stack_results["P"]
+    qs_noop = quasistatic_stack_transition(b_sol, b_sol.problem)
+    assert qs_noop.external_work_j == 0.0
+    assert qs_noop.delta_field_energy_j == 0.0
+
+    # 3. No-op switch on 3-plate planar stack returns a re-solvable after.problem despite float rounding
+    pl3 = PlanarStackProblem(
+        ("P1", "P2", "P3"),
+        (0.0, 1.0 / 128.0, 1.0 / 64.0),
+        1.0 / 32.0,
+        (
+            ConductorGroup(("P1",), FixedPotential(8.0)),
+            ConductorGroup(("P2",), FixedPotential(1.0)),
+            ConductorGroup(("P3",), FixedPotential(0.0)),
+        ),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+    )
+    s_pl3 = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("B3", pl3, {"P1": "n1", "P2": "n2", "P3": "n3"}),),
+            sources=(
+                VoltageSource("V1", "n1", "n3", 8.0),
+                VoltageSource("V2", "n2", "n3", 1.0),
+            ),
+            ground_nodes=("n3",),
+        )
+    )
+    sw_noop = switch_capacitive_network(s_pl3)
+    res_again = solve_capacitive_network(sw_noop.after.problem)
+    assert isclose(res_again.final_field_energy_j, s_pl3.final_field_energy_j, rel_tol=1e-12)
+
+    # 4. quasistatic_network_transition refuses explicit conflicting zero initial_charges_c on a charged block
+    with pytest.raises(UnsupportedProblem, match="conflicting initial_charges_c"):
+        quasistatic_network_transition(
+            net_sol,
+            CapacitiveNetworkProblem(
+                blocks=(
+                    CoupledStackBlock(
+                        "P",
+                        pl,
+                        {"L": "nL", "R": "nR"},
+                        initial_charges_c={"L": 0.0, "R": 0.0},
+                    ),
+                ),
+                sources=(VoltageSource("V", "nL", "nR", 100.0),),
+                ground_nodes=("nR",),
+            ),
+        )
+
+    # 5. Visible HTML renders both per-switch charge transfers and per-ground-pin transfers
+    p_vis = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C1", "a", "g1", 2e-6),
+            CapacitorBranch("C2", "b", "g2", 2e-6),
+        ),
+        sources=(VoltageSource("V", "a", "g1", 12.0),),
+        switches=(IdealSwitch("S1", "a", "b", closed=False),),
+        ground_nodes=("g1", "g2"),
+    )
+    sw_vis = switch_capacitive_network(
+        solve_capacitive_network(p_vis),
+        sources=(),
+        switches=(IdealSwitch("S1", "a", "b", closed=True),),
+    )
+    html = render_capacitive_network_html(sample_capacitive_network_view(sw_vis))
+    visible_html = html.split('<script id="capacitive-network-data"')[0]
+    assert "<h3>Ideal Switches</h3>" in visible_html
+    assert "<th>Charge a → b (µC)</th>" in visible_html
+    assert "<th>To Ground (µC)</th>" in visible_html
+    # S1 carries +12 uC (from 24 uC on C1 splitting evenly to 12 uC on C1 and 12 uC on C2)
+    assert "<td>12</td>" in visible_html
+    assert "<td>-12</td>" in visible_html
