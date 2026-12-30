@@ -36,6 +36,27 @@ def test_all_workflow_names_are_unique():
         seen[name] = wf.name
 
 
+_PRESERVED_CONCURRENCY: dict[str, tuple[str, str]] = {
+    "m35a-scientific-regression.yml": (
+        "m35a-science-${{ github.event.pull_request.number || github.run_id }}",
+        "${{ github.event_name == 'pull_request' }}",
+    ),
+    "m35b-independent-sweep.yml": (
+        "m35b-native-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+        "false",
+    ),
+    "post-m40b-audit.yml": (
+        "post-m40b-audit-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+        "${{ github.event_name == 'pull_request' }}",
+    ),
+}
+
+_STANDARD_CONCURRENCY = (
+    "${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}",
+    "${{ github.event_name == 'pull_request' }}",
+)
+
+
 @pytest.mark.parametrize("wf", WORKFLOWS, ids=lambda p: p.name)
 def test_workflow_concurrency_never_cancels_main(wf: Path):
     text = wf.read_text(encoding="utf-8")
@@ -45,9 +66,14 @@ def test_workflow_concurrency_never_cancels_main(wf: Path):
         re.M,
     )
     assert m is not None, f"{wf.name} is missing a top-level concurrency block"
+    group_expr = m.group(1).strip()
     cancel_expr = m.group(2).strip()
-    assert cancel_expr in ("false", "${{ github.event_name == 'pull_request' }}"), (
-        f"{wf.name} must only cancel in-progress runs on pull_request (or never), got {cancel_expr!r}"
+    expected_group, expected_cancel = _PRESERVED_CONCURRENCY.get(wf.name, _STANDARD_CONCURRENCY)
+    assert group_expr == expected_group, (
+        f"{wf.name} concurrency group must isolate pushes from PRs: expected {expected_group!r}, got {group_expr!r}"
+    )
+    assert cancel_expr == expected_cancel, (
+        f"{wf.name} cancel-in-progress mismatch: expected {expected_cancel!r}, got {cancel_expr!r}"
     )
 
 
@@ -87,10 +113,26 @@ def test_playwright_workflows_cache_chromium_and_preserve_deps(wf: Path):
     assert "uses: actions/cache@v4" in text, wf.name
     assert "path: ~/.cache/ms-playwright" in text, wf.name
     assert f"playwright-chromium-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{ver}" in text, wf.name
-    assert "steps.playwright-cache.outputs.cache-hit != 'true'" in text, wf.name
-    if "--with-deps" in text:
-        assert "steps.playwright-cache.outputs.cache-hit == 'true'" in text, wf.name
-        assert "python -m playwright install-deps chromium" in text, wf.name
+    if wf.name == "legacy-source-viewers.yml" or "--with-deps" in text:
+        assert re.search(
+            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\n"
+            r"\s+run:\s*python -m playwright install --with-deps chromium\s*$",
+            text,
+            re.M,
+        ), f"{wf.name} must install Chromium + OS deps on cache miss"
+        assert re.search(
+            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*==\s*'true'\n"
+            r"\s+run:\s*python -m playwright install-deps chromium\s*$",
+            text,
+            re.M,
+        ), f"{wf.name} must still install OS deps on cache hit"
+    else:
+        assert re.search(
+            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\n"
+            r"\s+run:\s*python -m playwright install chromium\s*$",
+            text,
+            re.M,
+        ), f"{wf.name} must gate playwright install chromium on cache miss"
 
 
 def test_required_full_suite_workflows_use_parallel_xdist_and_preserve_job_ids():
