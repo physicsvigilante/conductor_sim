@@ -1105,6 +1105,15 @@ def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
             for i in range(3)
         ]
 
+    def _safe_force_vec(
+        getter: Any, fallback_vecs: tuple[tuple[float, ...], ...], label: str
+    ) -> list[float | None]:
+        try:
+            vec = getter()
+            return [_safe_finite_float(x, f"{label}[{i}]", limits) for i, x in enumerate(vec)]
+        except OverflowError:
+            return _exact_vec_sum(fallback_vecs, label)
+
     charges = [
         {
             "charge_c": _safe_finite_float(c.source.charge_c, "charge_c", limits),
@@ -1112,16 +1121,20 @@ def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
             "direct_force_n": [_safe_finite_float(x, "direct_force_n", limits) for x in c.direct_force_n],
             "induced_force_n": [_safe_finite_float(x, "induced_force_n", limits) for x in c.induced_force_n],
             "background_force_n": [_safe_finite_float(x, "background_force_n", limits) for x in c.background_force_n],
-            "conductor_force_n": _exact_vec_sum((c.induced_force_n, c.background_force_n), "conductor_force_n"),
-            "total_force_n": _exact_vec_sum(
-                (c.direct_force_n, c.induced_force_n, c.background_force_n), "total_force_n"
+            "conductor_force_n": _safe_force_vec(
+                lambda c=c: c.conductor_force_n, (c.induced_force_n, c.background_force_n), "conductor_force_n"
+            ),
+            "total_force_n": _safe_force_vec(
+                lambda c=c: c.total_force_n,
+                (c.direct_force_n, c.induced_force_n, c.background_force_n),
+                "total_force_n",
             ),
         }
         for c in result.charges
     ]
-    if result.energy._total_override_j is not None:
-        total_j = _safe_finite_float(result.energy._total_override_j, "energy.total_j", limits)
-    else:
+    try:
+        total_j = _safe_finite_float(result.energy.total_j, "energy.total_j", limits)
+    except OverflowError:
         total_j = _safe_fraction_float(
             Fraction(result.energy.direct_j)
             + Fraction(result.energy.induced_j)

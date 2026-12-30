@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from html import escape
 import json
-from math import isfinite, sqrt, ulp
+from math import isfinite, nextafter, sqrt, ulp
 from pathlib import Path
 from typing import Any, Literal
 
@@ -162,9 +162,9 @@ def _refine_root(
     slo = _sign_exact(ylo, target_f)
     shi = _sign_exact(yhi, target_f)
     if slo == 0:
-        return ParameterRoot(lo, ylo, 0.0, (a, b))
+        return ParameterRoot(lo, ylo, 0.0, (lo, lo))
     if shi == 0:
-        return ParameterRoot(hi, yhi, 0.0, (a, b))
+        return ParameterRoot(hi, yhi, 0.0, (hi, hi))
     if slo == shi:
         return None
 
@@ -180,7 +180,7 @@ def _refine_root(
         ymid = probe.value
         smid = _sign_exact(ymid, target_f)
         if smid == 0:
-            return ParameterRoot(mid, ymid, 0.0, (lo, hi))
+            return ParameterRoot(mid, ymid, 0.0, (mid, mid))
         if smid == slo:
             lo, ylo, slo = mid, ymid, smid
         else:
@@ -192,16 +192,40 @@ def _refine_root(
     rlo = abs(Fraction(ylo) - target_f)
     rhi = abs(Fraction(yhi) - target_f)
     min_final = min(rlo, rhi)
-    max_final = max(rlo, rhi)
     max_orig = max(ra0, rb0)
-    # Reject poles (residual diverges) and symmetric or asymmetric step discontinuities
-    # (at any continuous root, both one-sided residuals shrink toward zero as the bracket narrows).
+    # 1. Reject poles (residual diverges beyond coarse bracket endpoints).
     if min_final > max_orig:
         return None
-    orig_span = Fraction(b) - Fraction(a)
-    final_span = Fraction(hi) - Fraction(lo)
-    if orig_span > 0 and final_span * 100 < orig_span and max_final * 4 > max_orig:
-        return None
+
+    # 2. Local continuity check across the immediate binary64 neighbors of the converged 1-ULP
+    # bracket [lo, hi]. At any smooth crossing, at least one bracket endpoint has a residual
+    # comparable to its own side's 1-ULP variation; at any symmetric or asymmetric jump
+    # discontinuity (flat or sloped), both sides' residuals vastly exceed their own 1-ULP steps.
+    diff_left: Fraction | None = None
+    lo_prev = nextafter(lo, float("-inf"))
+    if a <= lo_prev < lo:
+        p_left = _eval_sample(evaluator, lo_prev)
+        if p_left.status == "ok" and p_left.value is not None:
+            diff_left = abs(Fraction(ylo) - Fraction(p_left.value))
+        else:
+            discovered_refusals.append(p_left)
+    diff_right: Fraction | None = None
+    hi_next = nextafter(hi, float("inf"))
+    if hi < hi_next <= b:
+        p_right = _eval_sample(evaluator, hi_next)
+        if p_right.status == "ok" and p_right.value is not None:
+            diff_right = abs(Fraction(p_right.value) - Fraction(yhi))
+        else:
+            discovered_refusals.append(p_right)
+    if diff_left is not None and diff_right is not None:
+        if rlo > 32 * diff_left and rhi > 32 * diff_right:
+            return None
+    elif diff_left is not None:
+        if min_final > 32 * diff_left:
+            return None
+    elif diff_right is not None:
+        if min_final > 32 * diff_right:
+            return None
 
     if rlo <= rhi:
         best_p, best_y = lo, ylo
@@ -228,41 +252,65 @@ def _refine_extremum(
     maximize: bool,
     discovered_refusals: list[ParameterSweepSample],
 ) -> tuple[float, float]:
-    """Golden-section refinement inside [a, b], recording any refusal encountered and falling back safely."""
+    """Golden-section refinement inside [a, b], preserving every valid probe and any refusal."""
     lo, hi = a, b
     best_p, best_y = p0, y0
-    c = _lerp(hi, lo, _INV_PHI)
-    d = _lerp(lo, hi, _INV_PHI)
-    if not (lo < c < d < hi):
-        return best_p, best_y
-    sc = _eval_sample(evaluator, c)
-    if sc.status != "ok" or sc.value is None:
-        discovered_refusals.append(sc)
-        return best_p, best_y
-    sd = _eval_sample(evaluator, d)
-    if sd.status != "ok" or sd.value is None:
-        discovered_refusals.append(sd)
-        return best_p, best_y
-    fc, fd = sc.value, sd.value
 
     def _better(y_new: float, y_old: float) -> bool:
         return (y_new > y_old) if maximize else (y_new < y_old)
 
-    if _better(fc, best_y):
-        best_p, best_y = c, fc
-    if _better(fd, best_y):
-        best_p, best_y = d, fd
+    def _probe_tiny_interval(x_lo: float, x_hi: float) -> None:
+        nonlocal best_p, best_y
+        cur = nextafter(x_lo, float("inf"))
+        for _ in range(64):
+            if not (x_lo < cur < x_hi):
+                break
+            s = _eval_sample(evaluator, cur)
+            if s.status == "ok" and s.value is not None:
+                if _better(s.value, best_y):
+                    best_p, best_y = cur, s.value
+            else:
+                discovered_refusals.append(s)
+            cur = nextafter(cur, float("inf"))
+
+    c = _lerp(hi, lo, _INV_PHI)
+    d = _lerp(lo, hi, _INV_PHI)
+    if not (lo < c < d < hi):
+        _probe_tiny_interval(lo, hi)
+        return best_p, best_y
+
+    sc = _eval_sample(evaluator, c)
+    if sc.status == "ok" and sc.value is not None:
+        if _better(sc.value, best_y):
+            best_p, best_y = c, sc.value
+    else:
+        discovered_refusals.append(sc)
+
+    sd = _eval_sample(evaluator, d)
+    if sd.status == "ok" and sd.value is not None:
+        if _better(sd.value, best_y):
+            best_p, best_y = d, sd.value
+    else:
+        discovered_refusals.append(sd)
+
+    if sc.status != "ok" or sc.value is None or sd.status != "ok" or sd.value is None:
+        return best_p, best_y
+
+    fc, fd = sc.value, sd.value
 
     for _ in range(128):
         if not (lo < c < d < hi):
+            _probe_tiny_interval(lo, hi)
             break
         if (0.5 * hi - 0.5 * lo) <= 8.0 * ulp(max(abs(lo), abs(hi))):
+            _probe_tiny_interval(lo, hi)
             break
         if (fc >= fd) if maximize else (fc <= fd):
             hi = d
             d, fd = c, fc
             c = _lerp(hi, lo, _INV_PHI)
             if not (lo < c < d):
+                _probe_tiny_interval(lo, hi)
                 break
             sc = _eval_sample(evaluator, c)
             if sc.status != "ok" or sc.value is None:
@@ -276,6 +324,7 @@ def _refine_extremum(
             c, fc = d, fd
             d = _lerp(lo, hi, _INV_PHI)
             if not (c < d < hi):
+                _probe_tiny_interval(lo, hi)
                 break
             sd = _eval_sample(evaluator, d)
             if sd.status != "ok" or sd.value is None:

@@ -258,3 +258,95 @@ def test_m49_sol_v1_reproducers():
     # P2 #7: custom method name 'custom template' must NOT misclassify as 'parallel_plates'
     fe_tmpl = ForceEnergyResult((), EnergyBreakdown(0.0, 0.0, 0.0, "reference"), "custom template")
     assert summarize_result(fe_tmpl)["family"] == "force_energy"
+
+
+def test_m49_sol_v2_reproducers():
+    from math import tanh, ulp
+    from conductor_sim import (
+        ElectrostaticProblem,
+        FixedNetCharge,
+        PointCharge,
+        SolidSphere,
+        force_energy,
+        solve_model,
+    )
+
+    # P2 #1: facade preserves native force totals (no cancellation from recomputing rounded parts)
+    prob_ext = ElectrostaticProblem(
+        charges=(PointCharge(1e-9, (2.0, 0.0, 0.0)),),
+        conductors=(SolidSphere(1.0, FixedNetCharge(1e-9 * 7.0 / 18.0), (0.0, 0.0, 0.0), "s"),),
+    )
+    fe_ext = force_energy(solve_model(prob_ext))
+    sum_ext = summarize_result(fe_ext)
+    assert sum_ext["observables"]["charges"][0]["total_force_n"][0] == fe_ext.charges[0].total_force_n[0]
+    assert sum_ext["observables"]["charges"][0]["conductor_force_n"][0] == fe_ext.charges[0].conductor_force_n[0]
+    assert sum_ext["observables"]["charges"][0]["total_force_n"][0] > 0.0
+
+    # P2 #2: sloped jumps & subnormal-to-max jumps rejected; smooth ultra-steep tanh crossing accepted
+    res_sloped_jump = sweep_parameter(
+        lambda x: -1.0 if x < 0.37 else 1.0 + 100.0 * (x - 0.37), (0.0, 1.0), num_samples=3, target=0.0
+    )
+    assert res_sloped_jump.roots == ()
+
+    res_asym_sloped_jump = sweep_parameter(
+        lambda x: -1e-8 if x < 0.37 else 1.0 + 1e10 * (x - 0.37), (0.0, 1.0), num_samples=3, target=0.0
+    )
+    assert res_asym_sloped_jump.roots == ()
+
+    u0 = ulp(0.0)
+    res_sub_jump = sweep_parameter(
+        lambda x: -u0 if x < 2.0 * u0 else 1.79e308, (0.0, 4.0 * u0), num_samples=3, target=0.0
+    )
+    assert res_sub_jump.roots == ()
+
+    u1 = ulp(1.0)
+    res_tanh = sweep_parameter(
+        lambda x: tanh(10.0 * ((x - 1.0) / u1 - 1e-9)), (1.0, 2.0), num_samples=3, target=0.0
+    )
+    assert len(res_tanh.roots) == 1
+    assert res_tanh.roots[0].parameter == 1.0
+
+    # P2 #3: returned root bracket never spans a known refusal
+    hole_p = 0.19098300562505255
+    res_root_hole = sweep_parameter(
+        lambda x: (_ for _ in ()).throw(OutsideDomain("hole")) if x == hole_p else x - 0.25,
+        (0.0, 1.0),
+        num_samples=3,
+        target=0.0,
+    )
+    assert len(res_root_hole.roots) == 1
+    assert res_root_hole.roots[0].parameter == 0.25
+    b_lo, b_hi = res_root_hole.roots[0].bracket
+    assert not (b_lo < hole_p < b_hi)
+
+    # P2 #4: edge refinement finds representable maximum at 1 + ulp(1.0) on (1, 1 + 4*ulp(1.0))
+    res_ulp_peak = sweep_parameter(
+        lambda x: -(((x - 1.0) / u1 - 1.0) ** 2), (1.0, 1.0 + 4.0 * u1), num_samples=3
+    )
+    assert res_ulp_peak.maximum is not None
+    assert res_ulp_peak.maximum.parameter == 1.0 + u1
+    assert res_ulp_peak.maximum.value == 0.0
+    assert res_ulp_peak.maximum.interior is True
+
+    # P2 #5: golden probe refusal (on either probe) does not discard the other probe's valid maximum
+    c1 = 0.19098300562505255
+    d1 = 0.30901699437494745
+    res_second_ref = sweep_parameter(
+        lambda x: (_ for _ in ()).throw(OutsideDomain("hole")) if x == d1 else -((x - c1) ** 2),
+        (0.0, 1.0),
+        num_samples=3,
+    )
+    assert res_second_ref.maximum is not None
+    assert isclose(res_second_ref.maximum.parameter, c1, abs_tol=1e-15)
+    assert res_second_ref.maximum.value == 0.0
+    assert res_second_ref.refused_count >= 1
+
+    res_first_ref = sweep_parameter(
+        lambda x: (_ for _ in ()).throw(OutsideDomain("hole")) if x == c1 else -((x - d1) ** 2),
+        (0.0, 1.0),
+        num_samples=3,
+    )
+    assert res_first_ref.maximum is not None
+    assert isclose(res_first_ref.maximum.parameter, d1, abs_tol=1e-15)
+    assert res_first_ref.maximum.value == 0.0
+    assert res_first_ref.refused_count >= 1

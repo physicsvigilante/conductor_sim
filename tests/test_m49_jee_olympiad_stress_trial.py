@@ -507,7 +507,7 @@ def test_14_grounded_plane_gravity_levitation_auto_backend():
 
 
 def test_15_parallel_plates_2d_parabolic_deflection_with_gravity():
-    """15. Charged particle between biased parallel plates + gravity follows exact parabola."""
+    """15. Charged particle between biased parallel plates + gravity follows near-parabolic deflection."""
     q = 1e-9
     m = 1e-6
     d = 0.04
