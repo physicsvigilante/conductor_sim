@@ -557,20 +557,37 @@ def _validate_cylindrical_state_record(state: object) -> None:
     gap_layers = state.get("gap_layers")
     if not isinstance(gap_layers, list):
         raise ValueError("cylindrical stack state.gap_layers must be a list")
+    expected_violations: list[str] = []
     for lf in gap_layers:
         if not isinstance(lf, dict):
             raise ValueError("each gap_layer entry must be a dict")
+        g_idx = lf.get("gap_index")
+        l_idx = lf.get("layer_index")
+        if not _is_int(g_idx) or g_idx < 0 or not _is_int(l_idx) or l_idx < 0:
+            raise ValueError("gap_layer gap_index and layer_index must be non-negative integers")
         _require_finite_num(lf.get("r_inner_m"), "gap_layer.r_inner_m")
         _require_finite_num(lf.get("r_outer_m"), "gap_layer.r_outer_m", positive=True)
         _require_finite_num(lf.get("relative_permittivity"), "gap_layer.relative_permittivity", positive=True)
         if "exceeds_breakdown" not in lf or not isinstance(lf["exceeds_breakdown"], bool):
             raise ValueError("gap_layer.exceeds_breakdown must be an explicit bool")
+        bd_field = lf.get("breakdown_field_v_per_m")
+        bd_margin = lf.get("breakdown_margin_v_per_m")
+        if bd_field is None:
+            if bd_margin is not None or lf["exceeds_breakdown"]:
+                raise ValueError("unrated gap_layer cannot have a breakdown margin or exceeds_breakdown=True")
+        else:
+            _require_finite_num(bd_field, "gap_layer.breakdown_field_v_per_m", positive=True)
+            margin_val = _require_finite_num(bd_margin, "gap_layer.breakdown_margin_v_per_m")
+            if (margin_val < 0.0) != lf["exceeds_breakdown"]:
+                raise ValueError("gap_layer.exceeds_breakdown is inconsistent with breakdown_margin_v_per_m")
+        if lf["exceeds_breakdown"]:
+            expected_violations.append(f"gap{g_idx}:layer{l_idx}")
     if "breakdown_violations" in state:
         bvs = state["breakdown_violations"]
         if not isinstance(bvs, list) or not all(isinstance(v, str) for v in bvs):
             raise ValueError("state.breakdown_violations must be a list of strings")
-        if bool(bvs) != any(lf["exceeds_breakdown"] for lf in gap_layers):
-            raise ValueError("state.breakdown_violations is inconsistent with gap_layers exceeds_breakdown flags")
+        if bvs != expected_violations:
+            raise ValueError("state.breakdown_violations is inconsistent with per-layer exceeds_breakdown flags")
 
     prof = state.get("profile")
     if not isinstance(prof, dict):

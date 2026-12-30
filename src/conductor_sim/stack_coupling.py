@@ -250,15 +250,24 @@ def _solve_coupling(
                             reverse=True,
                         )
                     if large_groups:
+                        def _is_finite_f64(val: Fraction) -> bool:
+                            try:
+                                f = float(val)
+                                return isfinite(f) and (f != 0.0 or val == _ZERO)
+                            except OverflowError:
+                                return False
+
                         def _is_exact_f64(val: Fraction) -> bool:
                             try:
                                 return Fraction(float(val)) == val
                             except OverflowError:
                                 return False
 
+                        finite_picks = [idx for idx in large_groups if _is_finite_f64(targets[idx] - residual)]
+                        pool = finite_picks if finite_picks else large_groups
                         pick = next(
-                            (idx for idx in large_groups if _is_exact_f64(targets[idx] - residual)),
-                            large_groups[0],
+                            (idx for idx in pool if _is_exact_f64(targets[idx] - residual)),
+                            pool[0],
                         )
                         targets[pick] -= residual
             ref_id = (

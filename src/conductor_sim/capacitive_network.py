@@ -1184,7 +1184,7 @@ def solve_capacitive_network(problem: CapacitiveNetworkProblem) -> CapacitiveNet
 
 def _passive_unit_excitation_exact(
     problem: CapacitiveNetworkProblem, node_a: str, node_b: str
-) -> tuple[dict[str, Fraction] | None, Fraction, tuple[str, ...]]:
+) -> tuple[dict[str, Fraction] | None, Fraction, tuple[str, ...], str | None]:
     """Solve a unit 1 V passive excitation purely in exact Fraction arithmetic without binary64 rounding."""
     if type(problem) is not CapacitiveNetworkProblem:
         raise UnsupportedProblem("expected a CapacitiveNetworkProblem")
@@ -1260,20 +1260,47 @@ def _passive_unit_excitation_exact(
                     visited[nxt] = True
                     queue.append(nxt)
 
-    anchor = node_a if (problem.ground_nodes and node_a in problem.ground_nodes) else node_b
-    anchor_super = node_to_super[anchor]
-    grounds = [anchor]
-    for cid, rep_node in enumerate(comp_rep):
-        if cid != comp_of[anchor_super]:
-            grounds.append(rep_node)
+    active_comp = comp_of[sa]
+    ref_node = problem.voltage_reference_node
+    ref_comp = comp_of[node_to_super[ref_node]] if ref_node is not None else None
+
+    if problem.ground_nodes:
+        anchor = node_a if node_a in problem.ground_nodes else node_b
+        if ref_node is not None and ref_comp == comp_of[node_to_super[anchor]]:
+            raise UnsupportedProblem(
+                "voltage_reference_node is redundant when its subnetwork is already grounded"
+            )
+        verify_ref: str | None = ref_node
+        grounds = [anchor]
+        for cid, rep_node in enumerate(comp_rep):
+            if cid != comp_of[node_to_super[anchor]] and cid != ref_comp:
+                grounds.append(rep_node)
+    elif ref_node is not None and ref_comp == active_comp:
+        verify_ref = ref_node
+        grounds = [rep_node for cid, rep_node in enumerate(comp_rep) if cid != active_comp]
+    elif ref_node is not None:
+        verify_ref = ref_node
+        grounds = [node_b]
+        for cid, rep_node in enumerate(comp_rep):
+            if cid != comp_of[sb] and cid != ref_comp:
+                grounds.append(rep_node)
+    else:
+        verify_ref = None
+        grounds = [node_b]
+        for cid, rep_node in enumerate(comp_rep):
+            if cid != comp_of[sb]:
+                grounds.append(rep_node)
 
     if comp_of[sa] != comp_of[sb]:
-        return None, _ZERO, tuple(grounds)
+        return None, _ZERO, tuple(grounds), verify_ref
 
-    # Assemble exact MNA system for V(node_a) - V(node_b) = 1 V with grounds pinned at 0 V
+    # Assemble exact MNA system for V(node_a) - V(node_b) = 1 V with grounds/reference pinned at 0 V
+    pin_nodes = list(grounds)
+    if verify_ref is not None:
+        pin_nodes.append(verify_ref)
     ground_supers: list[int] = []
     seen_gs: set[int] = set()
-    for g in grounds:
+    for g in pin_nodes:
         gs = node_to_super[g]
         if gs not in seen_gs:
             seen_gs.add(gs)
@@ -1312,12 +1339,12 @@ def _passive_unit_excitation_exact(
     q_test = sol_vec[n_super + n_const - 1]
     node_v_exact = {n: v_super[node_to_super[n]] for n in nodes}
     # For a 1 V test source on an uncharged passive network, C_eq = Q_test / 1 V exactly.
-    return node_v_exact, q_test, tuple(grounds)
+    return node_v_exact, q_test, tuple(grounds), verify_ref
 
 
 def equivalent_capacitance_f(problem: CapacitiveNetworkProblem, node_a: str, node_b: str) -> float:
     """Compute exact passive equivalent capacitance (in farads) between ``node_a`` and ``node_b``."""
-    _, c_eq_exact, _ = _passive_unit_excitation_exact(problem, node_a, node_b)
+    _, c_eq_exact, _, _ = _passive_unit_excitation_exact(problem, node_a, node_b)
     return _representable(c_eq_exact, "equivalent capacitance")
 
 
@@ -1342,7 +1369,7 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
             "max_safe_terminal_voltage_v requires an initially uncharged passive network; "
             "precharged networks have asymmetric +/- breakdown limits"
         )
-    node_v_exact, _, grounds = _passive_unit_excitation_exact(problem, node_a, node_b)
+    node_v_exact, _, grounds, verify_ref = _passive_unit_excitation_exact(problem, node_a, node_b)
     if node_v_exact is None:
         raise UnsupportedProblem("terminals are disconnected; safe terminal voltage is unbounded by the network")
     limits: list[Fraction] = []
@@ -1391,8 +1418,13 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
         sources=(VoltageSource("__m47_safe_verify_source__", node_a, node_b, v_float),),
         switches=problem.switches,
         ground_nodes=grounds,
+        voltage_reference_node=verify_ref,
     )
     verify_sol = _solve_network_core(verify_prob)
+    for blk_sol in verify_sol.stack_results.values():
+        if isinstance(blk_sol, CylindricalStackSolution):
+            _ = blk_sol.field_energy_j
+            _ = blk_sol.field_energy_per_length_j_per_m
     if verify_sol.breakdown_violations:
         raise UnsupportedProblem("maximum safe terminal voltage could not be certified without breakdown")
     return v_float

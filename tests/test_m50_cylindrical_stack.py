@@ -848,26 +848,48 @@ class TestSolV1RegressionProbes:
 
 class TestSolV2RegressionProbes:
     def test_network_safe_voltage_respects_declared_first_terminal_ground(self):
-        # v2 P1: grounding A (the first query terminal) underflows intermediate node M, so safe voltage must refuse
-        coax = CylindricalStackProblem(
-            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", nextafter(1.0, float("inf")), 2.0)),
-            1e300,
+        from conductor_sim import PlanarStackProblem
+
+        # v2 P1: grounding A (the first query terminal) underflows intermediate node M, so safe voltage must refuse;
+        # grounding B keeps V(M) == 1.0 V, finite Q, finite E, and finite field_energy_j.
+        planar = PlanarStackProblem(
+            ("a", "b"),
+            (0.0, 1e-200),
+            1e200,
             (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+            d_left_c_per_m2=0.0,
+            d_right_c_per_m2=0.0,
+            permittivity_f_per_m=1.0,
         )
         net_a_gnd = CapacitiveNetworkProblem(
-            blocks=(CoupledStackBlock("coax", coax, {"a": "A", "b": "M"}),),
-            capacitors=(CapacitorBranch("lump", "M", "B", 1e-20, breakdown_voltage_v=1.0),),
+            blocks=(CoupledStackBlock("p", planar, {"a": "A", "b": "M"}),),
+            capacitors=(CapacitorBranch("lump", "M", "B", 1e75, breakdown_voltage_v=1.0),),
             ground_nodes=("A",),
         )
         with pytest.raises(UnsupportedProblem):
             max_safe_terminal_voltage_v(net_a_gnd, "A", "B")
 
-        # With B grounded, the same network solves cleanly at 1.0 V
+        # With B grounded, the same network solves cleanly at 1.0 V with finite embedded energy
         net_b_gnd = replace(net_a_gnd, ground_nodes=("B",))
         v_safe = max_safe_terminal_voltage_v(net_b_gnd, "A", "B")
         assert v_safe == 1.0
         sol_b = solve_model(replace(net_b_gnd, sources=(VoltageSource("src", "A", "B", v_safe),)))
         assert sol_b.breakdown_violations == ()
+        assert sol_b.stack_results["p"].field_energy_j > 0.0
+
+        # Original v2 coax reproducer (L=1e300) also refuses cleanly on ground_nodes=("A",)
+        coax = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", nextafter(1.0, float("inf")), 2.0)),
+            1e300,
+            (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+        )
+        coax_net = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("coax", coax, {"a": "A", "b": "M"}),),
+            capacitors=(CapacitorBranch("lump", "M", "B", 1e-20, breakdown_voltage_v=1.0),),
+            ground_nodes=("A",),
+        )
+        with pytest.raises(UnsupportedProblem):
+            max_safe_terminal_voltage_v(coax_net, "A", "B")
 
     def test_neutrality_reconciliation_never_reverses_tiny_charge(self):
         # v2 P2 #2: (1e-40, 1e-9, -nextafter(1e-9, 0)) must keep 1e-40 positive on both coax and planar stacks
@@ -939,3 +961,105 @@ class TestSolV2RegressionProbes:
         huge_disc["states"][0]["profile"]["discontinuities"].append({"r_m": sys.float_info.max})
         with pytest.raises(ValueError):
             render_cylindrical_stack_html(huge_disc)
+
+
+class TestSolV3RegressionProbes:
+    def test_network_safe_voltage_honors_voltage_reference_node(self):
+        from conductor_sim import PlanarStackProblem
+
+        # v3 P1: voltage_reference_node="A" has the same intermediate underflow as ground_nodes=("A",)
+        planar = PlanarStackProblem(
+            ("a", "b"),
+            (0.0, 1e-200),
+            1e200,
+            (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+            d_left_c_per_m2=0.0,
+            d_right_c_per_m2=0.0,
+            permittivity_f_per_m=1.0,
+        )
+        net_a_ref = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("p", planar, {"a": "A", "b": "M"}),),
+            capacitors=(CapacitorBranch("lump", "M", "B", 1e75, breakdown_voltage_v=1.0),),
+            voltage_reference_node="A",
+        )
+        with pytest.raises(UnsupportedProblem):
+            max_safe_terminal_voltage_v(net_a_ref, "A", "B")
+
+        net_b_ref = replace(net_a_ref, voltage_reference_node="B")
+        v_safe = max_safe_terminal_voltage_v(net_b_ref, "A", "B")
+        assert v_safe == 1.0
+        sol_b = solve_model(replace(net_b_ref, sources=(VoltageSource("src", "A", "B", v_safe),)))
+        assert sol_b.breakdown_violations == ()
+        assert sol_b.stack_results["p"].field_energy_j > 0.0
+
+        # Original v3 coax reproducer with voltage_reference_node="A" also refuses cleanly
+        coax = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", nextafter(1.0, float("inf")), 2.0)),
+            1e300,
+            (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+        )
+        coax_ref = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("coax", coax, {"a": "A", "b": "M"}),),
+            capacitors=(CapacitorBranch("lump", "M", "B", 1e-20, breakdown_voltage_v=1.0),),
+            voltage_reference_node="A",
+        )
+        with pytest.raises(UnsupportedProblem):
+            max_safe_terminal_voltage_v(coax_ref, "A", "B")
+
+    def test_neutrality_reconciliation_avoids_float_max_overflow(self):
+        from math import ulp
+
+        # v3 P2 #2: candidate selection must skip float_info.max + residual overflow and pick finite candidate
+        m = sys.float_info.max
+        stack = CylindricalStackProblem(
+            (
+                ConcentricConductor("a", 0.0, 1.0),
+                ConcentricConductor("b", 2.0, 2.0),
+                ConcentricConductor("c", 3.0, 3.0),
+            ),
+            1e200,
+            (
+                ConductorGroup(("a",), FixedNetCharge(m)),
+                ConductorGroup(("b",), FixedNetCharge(-nextafter(m, 0.0))),
+                ConductorGroup(("c",), FixedNetCharge(-1.75 * ulp(m))),
+            ),
+            permittivity_f_per_m=1e200,
+            voltage_reference=CylindricalVoltageReference("b", 0.0),
+        )
+        sol = solve_cylindrical_stack(stack)
+        assert sol.conductor_result("a").net_charge_c == m
+        assert sol.conductor_result("b").net_charge_c < 0.0
+
+    def test_report_rejects_per_layer_breakdown_flag_inconsistency(self):
+        from copy import deepcopy
+
+        # v3 P2 #3: flipping one of two failing layers to exceeds_breakdown=False must be rejected
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            1.0,
+            (ConductorGroup(("a",), FixedPotential(10.0)), ConductorGroup(("b",), Grounded())),
+            gap_layers=((DielectricLayer(0.5, 1.0), DielectricLayer(0.5, 2.0)),),
+            layer_breakdown_fields_v_per_m=((1.0, 1.0),),
+        )
+        rec = sample_cylindrical_stack_view(stack)
+        assert rec["states"][0]["breakdown_violations"] == ["gap0:layer0", "gap0:layer1"]
+        corrupted = deepcopy(rec)
+        corrupted["states"][0]["gap_layers"][0]["exceeds_breakdown"] = False
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(corrupted)
+
+    def test_network_safe_voltage_verifies_embedded_coaxial_energy_per_length(self):
+        # v3 P2 #4: both (1e100, 1e-160) and (1e-100, 1e160) overflow/underflow energy_per_length
+        for length, rating in ((1e100, 1e-160), (1e-100, 1e160)):
+            coax = CylindricalStackProblem(
+                (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+                length,
+                (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+                breakdown_field_v_per_m=rating,
+            )
+            net = CapacitiveNetworkProblem(
+                blocks=(CoupledStackBlock("coax", coax, {"a": "A", "b": "B"}),),
+                ground_nodes=("B",),
+            )
+            with pytest.raises(UnsupportedProblem):
+                max_safe_terminal_voltage_v(net, "A", "B")
