@@ -110,26 +110,31 @@ def test_playwright_workflows_cache_chromium_and_preserve_deps(wf: Path):
     m_ver = re.search(r"playwright==([0-9.]+)", text)
     assert m_ver is not None, wf.name
     ver = m_ver.group(1)
-    assert "uses: actions/cache@v4" in text, wf.name
-    assert "path: ~/.cache/ms-playwright" in text, wf.name
-    assert f"playwright-chromium-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{ver}" in text, wf.name
+    assert re.search(r"^\s+id:\s*playwright-cache\s*$", text, re.M), wf.name
+    assert re.search(r"^\s+uses:\s*actions/cache@v4\s*$", text, re.M), wf.name
+    assert re.search(r"^\s+path:\s*~/\.cache/ms-playwright\s*$", text, re.M), wf.name
+    assert re.search(
+        rf"^\s+key:\s*playwright-chromium-\$\{{\{{\s*runner\.os\s*\}}\}}-\$\{{\{{\s*runner\.arch\s*\}}\}}-{re.escape(ver)}\s*$",
+        text,
+        re.M,
+    ), wf.name
     if wf.name == "legacy-source-viewers.yml" or "--with-deps" in text:
         assert re.search(
-            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\n"
-            r"\s+run:\s*python -m playwright install --with-deps chromium\s*$",
+            r"^([ \t]+)if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\s*\n"
+            r"\1run:\s*python -m playwright install --with-deps chromium\s*$",
             text,
             re.M,
         ), f"{wf.name} must install Chromium + OS deps on cache miss"
         assert re.search(
-            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*==\s*'true'\n"
-            r"\s+run:\s*python -m playwright install-deps chromium\s*$",
+            r"^([ \t]+)if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*==\s*'true'\s*\n"
+            r"\1run:\s*python -m playwright install-deps chromium\s*$",
             text,
             re.M,
         ), f"{wf.name} must still install OS deps on cache hit"
     else:
         assert re.search(
-            r"if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\n"
-            r"\s+run:\s*python -m playwright install chromium\s*$",
+            r"^([ \t]+)if:\s*steps\.playwright-cache\.outputs\.cache-hit\s*!=\s*'true'\s*\n"
+            r"\1run:\s*python -m playwright install chromium\s*$",
             text,
             re.M,
         ), f"{wf.name} must gate playwright install chromium on cache miss"
