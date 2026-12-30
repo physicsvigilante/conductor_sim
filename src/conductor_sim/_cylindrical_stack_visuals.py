@@ -9,7 +9,7 @@ from fractions import Fraction
 from html import escape
 from itertools import islice
 import json
-from math import isfinite
+from math import isfinite, ulp
 import os
 from pathlib import Path
 import sys
@@ -92,22 +92,26 @@ def _sample_cylindrical_state(
     r0_in = Fraction(c0.inner_radius_m)
     if r0_in > 0:
         if sol.has_axial_line_charge:
-            r_cut = r0_in * Fraction(1, 20)
+            r_cut = max(r0_in * Fraction(1, 20), Fraction(ulp(0.0)))
             discontinuities.append({"r_m": 0.0, "kind": "axial_line_charge", "label": "λ₀"})
-            # Sample strictly positive cavity points r in [r_cut, r0_in]
-            prev_r = None
-            for k in range(samples_per_layer):
-                rf = r_cut if k == 0 else (r0_in if k == samples_per_layer - 1 else r_cut + (r0_in - r_cut) * Fraction(k, samples_per_layer - 1))
-                rv = float(rf)
-                if prev_r is not None and rv <= prev_r:
-                    continue
-                prev_r = rv
-                if rf == r0_in:
-                    vf = sol._state.voltages[0]
-                else:
-                    vf = sol._state.voltages[0] + (sol._lambda_axis_exact * _ln_ratio_fraction(rf, r0_in)) / sol._two_pi_eps_bg
-                ef = sol._lambda_axis_exact / (sol._two_pi_eps_bg * rf)
-                append_point(rv, _frac_to_float(vf, "cylindrical cavity potential"), _frac_to_float(ef, "cylindrical cavity electric field"))
+            # Only sample strictly positive binary64 cavity radii r in [r_cut, r0_in]; if r0_in == ulp(0.0),
+            # no strictly positive binary64 float lies below r0_in, so never fabricate a finite sample at r = 0.
+            if r_cut < r0_in:
+                prev_r = None
+                for k in range(samples_per_layer):
+                    rf = r_cut if k == 0 else (r0_in if k == samples_per_layer - 1 else r_cut + (r0_in - r_cut) * Fraction(k, samples_per_layer - 1))
+                    rv = _frac_to_float(rf, "cylindrical cavity radius")
+                    if rv <= 0.0 or (prev_r is not None and rv <= prev_r):
+                        continue
+                    prev_r = rv
+                    r_eval = Fraction(rv)
+                    if r_eval >= r0_in:
+                        r_eval = r0_in
+                        vf = sol._state.voltages[0]
+                    else:
+                        vf = sol._state.voltages[0] + (sol._lambda_axis_exact * _ln_ratio_fraction(r_eval, r0_in)) / sol._two_pi_eps_bg
+                    ef = sol._lambda_axis_exact / (sol._two_pi_eps_bg * r_eval)
+                    append_point(rv, _frac_to_float(vf, "cylindrical cavity potential"), _frac_to_float(ef, "cylindrical cavity electric field"))
         else:
             append_constant_segment(Fraction(0), r0_in, max(3, samples_per_layer // 2 + 1), sol.conductor_results[0].potential_v)
 
@@ -135,15 +139,16 @@ def _sample_cylindrical_state(
                 prev_r = None
                 for k in range(samples_per_layer):
                     rf = lo_f if k == 0 else (hi_f if k == samples_per_layer - 1 else lo_f + (hi_f - lo_f) * Fraction(k, samples_per_layer - 1))
-                    rv = float(rf)
+                    rv = _frac_to_float(rf, "cylindrical gap radius")
                     if prev_r is not None and rv <= prev_r:
                         continue
                     prev_r = rv
+                    r_eval = lo_f if k == 0 else (hi_f if k == samples_per_layer - 1 else Fraction(rv))
                     elast = tail_elastance
-                    if rf < hi_f:
-                        elast += _ln_ratio_fraction(rf, hi_f) / (sol._two_pi_eps0_l * kappa_f)
+                    if r_eval < hi_f:
+                        elast += _ln_ratio_fraction(r_eval, hi_f) / (sol._two_pi_eps0_l * kappa_f)
                     vf = v_outer + q_enc * elast
-                    ef = q_enc / (sol._two_pi_eps0_l * kappa_f * rf)
+                    ef = q_enc / (sol._two_pi_eps0_l * kappa_f * r_eval)
                     append_point(rv, _frac_to_float(vf, "cylindrical gap potential"), _frac_to_float(ef, "cylindrical gap electric field"))
                 if idx + 1 < len(sublayers):
                     next_kappa = sublayers[idx + 1][2]
@@ -297,6 +302,8 @@ def _svg_coaxial_cross_section(state: dict) -> str:
     size = 340
     cx = cy = 170.0
     max_px = 136.0
+    if "axial_line_charge_c_per_m" in state:
+        _require_finite_num(state["axial_line_charge_c_per_m"], "state.axial_line_charge_c_per_m")
     conductors = state.get("conductors") or []
     if not conductors:
         raise ValueError("cylindrical stack state must contain at least one conductor")
@@ -403,31 +410,43 @@ def _svg_radial_plot(
     w, h = 760, 230
     ml, mr, mt, mb = 78, 22, 24, 38
     pw, ph = w - ml - mr, h - mt - mb
+    max_f = Fraction(sys.float_info.max)
 
-    r_min = min(r_vals) if r_vals else 0.0
-    r_max = max(r_vals) if r_vals else 1.0
-    if r_max <= r_min:
-        r_max = r_min + 1.0
+    r_min_f = Fraction(min(r_vals)) if r_vals else Fraction(0)
+    r_max_f = Fraction(max(r_vals)) if r_vals else Fraction(1)
+    if r_max_f <= r_min_f:
+        r_max_f = min(r_min_f + 1, max_f)
+        if r_max_f <= r_min_f:
+            r_min_f = r_max_f - 1
+    r_span_f = r_max_f - r_min_f
 
     finite_y = [float(y) for y in y_vals if y is not None and isfinite(float(y))]
+    flat_extreme = False
     if not finite_y:
-        y_min, y_max = -1.0, 1.0
+        y_lo_f, y_hi_f = Fraction(-1), Fraction(1)
     else:
-        y_min, y_max = min(finite_y), max(finite_y)
-        if y_min == y_max:
-            pad = max(abs(y_min) * 0.15, 1.0)
-            y_min -= pad
-            y_max += pad
+        y_min_f = Fraction(min(finite_y))
+        y_max_f = Fraction(max(finite_y))
+        if y_min_f == y_max_f:
+            pad_f = max(abs(y_min_f) * Fraction(3, 20), Fraction(1))
+            if y_min_f - pad_f >= -max_f and y_max_f + pad_f <= max_f:
+                y_lo_f, y_hi_f = y_min_f - pad_f, y_max_f + pad_f
+            else:
+                flat_extreme = True
+                y_lo_f, y_hi_f = y_min_f, y_max_f
         else:
-            pad = (y_max - y_min) * 0.1
-            y_min -= pad
-            y_max += pad
+            pad_f = (y_max_f - y_min_f) * Fraction(1, 10)
+            y_lo_f = max(y_min_f - pad_f, -max_f)
+            y_hi_f = min(y_max_f + pad_f, max_f)
+    y_span_f = y_hi_f - y_lo_f
 
     def sx(rv: float) -> float:
-        return ml + ((rv - r_min) / (r_max - r_min)) * pw
+        return ml + float((Fraction(rv) - r_min_f) / r_span_f) * pw
 
     def sy(yv: float) -> float:
-        return mt + (1.0 - (yv - y_min) / (y_max - y_min)) * ph
+        if flat_extreme or y_span_f == 0:
+            return mt + 0.5 * ph
+        return mt + (1.0 - float((Fraction(yv) - y_lo_f) / y_span_f)) * ph
 
     parts = [
         f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="{escape(y_label, quote=True)}">',
@@ -435,18 +454,25 @@ def _svg_radial_plot(
         f'<rect x="{ml}" y="{mt}" width="{pw}" height="{ph}" fill="#f8fafc" stroke="#cbd5e1"/>',
     ]
 
-    # Horizontal grid & y-axis ticks
-    for k in range(5):
-        frac = k / 4.0
-        yv = y_min + frac * (y_max - y_min)
-        py = sy(yv)
+    # Horizontal grid & y-axis ticks (exact Fraction interpolation prevents binary64 overflow)
+    if flat_extreme or y_span_f == 0:
+        py = mt + 0.5 * ph
         parts.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
         parts.append(
             f'<text x="{ml - 8}" y="{py + 4:.1f}" font-size="10" text-anchor="end" fill="#475569">'
-            f'{escape(_fmt(yv))}</text>'
+            f'{escape(_fmt(float(y_lo_f)))}</text>'
         )
+    else:
+        for k in range(5):
+            yv_f = y_lo_f + y_span_f * Fraction(k, 4)
+            py = sy(float(yv_f))
+            parts.append(f'<line x1="{ml}" y1="{py:.1f}" x2="{ml + pw}" y2="{py:.1f}" stroke="#e2e8f0" stroke-width="1"/>')
+            parts.append(
+                f'<text x="{ml - 8}" y="{py + 4:.1f}" font-size="10" text-anchor="end" fill="#475569">'
+                f'{escape(_fmt(float(yv_f)))}</text>'
+            )
 
-    if y_min < 0.0 < y_max:
+    if not flat_extreme and y_lo_f < 0 < y_hi_f:
         y0 = sy(0.0)
         parts.append(f'<line x1="{ml}" y1="{y0:.1f}" x2="{ml + pw}" y2="{y0:.1f}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="4,3"/>')
 
@@ -482,11 +508,12 @@ def _svg_radial_plot(
 
     # X-axis ticks
     for k in range(5):
-        rv = r_min + (k / 4.0) * (r_max - r_min)
-        px = sx(rv)
+        rv_f = r_min_f + r_span_f * Fraction(k, 4)
+        rv_val = float(rv_f)
+        px = sx(rv_val)
         parts.append(
             f'<text x="{px:.1f}" y="{mt + ph + 16}" font-size="10" text-anchor="middle" fill="#475569">'
-            f'{escape(_fmt(rv))}</text>'
+            f'{escape(_fmt(rv_val))}</text>'
         )
     parts.append(
         f'<text x="{ml + pw / 2:.1f}" y="{h - 6}" font-size="11" text-anchor="middle" fill="#0f172a">Radius r (m)</text>'
@@ -498,6 +525,70 @@ def _svg_radial_plot(
     return "\n".join(parts)
 
 
+def _require_finite_num(value: object, label: str, *, positive: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite real number")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{label} outside binary64 range") from exc
+    if not isfinite(out) or (positive and out <= 0.0):
+        raise ValueError(f"{label} must be {'positive and finite' if positive else 'finite'}")
+    return out
+
+
+def _validate_cylindrical_state_record(state: object) -> None:
+    if not isinstance(state, dict):
+        raise ValueError("each cylindrical stack state must be a dict")
+    _require_finite_num(state.get("length_m"), "state.length_m", positive=True)
+    if "axial_line_charge_c_per_m" in state:
+        _require_finite_num(state["axial_line_charge_c_per_m"], "state.axial_line_charge_c_per_m")
+    conductors = state.get("conductors")
+    if not isinstance(conductors, list) or not conductors:
+        raise ValueError("cylindrical stack state must contain a non-empty conductors list")
+    for c in conductors:
+        if not isinstance(c, dict):
+            raise ValueError("each conductor entry must be a dict")
+        _require_finite_num(c.get("inner_radius_m"), "conductor.inner_radius_m")
+        _require_finite_num(c.get("outer_radius_m"), "conductor.outer_radius_m", positive=True)
+        _require_finite_num(c.get("potential_v"), "conductor.potential_v")
+
+    gap_layers = state.get("gap_layers")
+    if not isinstance(gap_layers, list):
+        raise ValueError("cylindrical stack state.gap_layers must be a list")
+    for lf in gap_layers:
+        if not isinstance(lf, dict):
+            raise ValueError("each gap_layer entry must be a dict")
+        _require_finite_num(lf.get("r_inner_m"), "gap_layer.r_inner_m")
+        _require_finite_num(lf.get("r_outer_m"), "gap_layer.r_outer_m", positive=True)
+        _require_finite_num(lf.get("relative_permittivity"), "gap_layer.relative_permittivity", positive=True)
+        if "exceeds_breakdown" in lf and not isinstance(lf["exceeds_breakdown"], bool):
+            raise ValueError("gap_layer.exceeds_breakdown must be a bool")
+
+    prof = state.get("profile")
+    if not isinstance(prof, dict):
+        raise ValueError("cylindrical stack state.profile must be a dict")
+    r_m = prof.get("r_m")
+    pot = prof.get("potential_v")
+    efield = prof.get("electric_field_v_per_m")
+    discs = prof.get("discontinuities")
+    if not (isinstance(r_m, list) and isinstance(pot, list) and isinstance(efield, list) and isinstance(discs, list)):
+        raise ValueError("profile r_m, potential_v, electric_field_v_per_m, and discontinuities must be lists")
+    if not (len(r_m) == len(pot) == len(efield)):
+        raise ValueError("profile r_m, potential_v, and electric_field_v_per_m must have equal length")
+    for rv in r_m:
+        _require_finite_num(rv, "profile.r_m")
+    for vv in pot:
+        _require_finite_num(vv, "profile.potential_v")
+    for ev in efield:
+        if ev is not None:
+            _require_finite_num(ev, "profile.electric_field_v_per_m")
+    for d in discs:
+        if not isinstance(d, dict):
+            raise ValueError("profile discontinuity entry must be a dict")
+        _require_finite_num(d.get("r_m"), "discontinuity.r_m")
+
+
 def render_cylindrical_stack_html(record: dict, *, title: str | None = None) -> str:
     """Render a standalone JS-off HTML+SVG report from a ``conductor_sim.cylindrical_stack_view.v1`` record."""
     if not isinstance(record, dict) or record.get("schema") != "conductor_sim.cylindrical_stack_view.v1":
@@ -505,6 +596,8 @@ def render_cylindrical_stack_html(record: dict, *, title: str | None = None) -> 
     states = record.get("states")
     if not isinstance(states, list) or not states:
         raise ValueError("cylindrical stack view record must contain at least one state")
+    for st in states:
+        _validate_cylindrical_state_record(st)
     if title is not None and (not isinstance(title, str) or not title.strip()):
         raise ValueError("title must be a non-empty string or None")
 

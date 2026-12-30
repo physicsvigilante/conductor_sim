@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
-from math import ulp
+from math import isfinite, ulp
 
 from .model import FixedNetCharge, FixedPotential, Grounded
 from .nested_shells import _solve_linear
@@ -166,6 +166,7 @@ def _solve_coupling(
     reference_type: type[PlanarVoltageReference] | type[CylindricalVoltageReference] = PlanarVoltageReference,
     stack_label: str = "planar",
     decimal_required_total: Fraction | None = None,
+    conserved_fixed_groups: frozenset[int] = frozenset(),
 ) -> _State:
     """Collapse wired vertices and solve the charge equations on free groups."""
     group_at, members = _group_layout(ids, groups)
@@ -184,6 +185,7 @@ def _solve_coupling(
         else:
             targets[i] = sum((initial_charges[j] for j in indices), _ZERO)
             if (type(constraint) is FixedNetCharge
+                    and i not in conserved_fixed_groups
                     and constraint.charge_c != float(targets[i])):
                 raise UnsupportedProblem("a switch must conserve each final floating group's charge")
 
@@ -209,12 +211,19 @@ def _solve_coupling(
                 if decimal_targets is not None and sum(decimal_targets.values(), _ZERO) == req_dec:
                     targets = decimal_targets
                 else:
-                    max_abs = max(
-                        (abs(float(q)) for q in (*targets.values(), required_total)),
-                        default=0.0,
-                    )
-                    if not (initial_charges is None and max_abs > 0.0
-                            and abs(total - required_total) <= Fraction((len(targets) + 1) * ulp(max_abs))):
+                    try:
+                        max_abs = max(
+                            (abs(float(q)) for q in (*targets.values(), required_total)),
+                            default=0.0,
+                        )
+                    except OverflowError:
+                        max_abs = float("inf")
+                    if not (
+                        initial_charges is None
+                        and max_abs > 0.0
+                        and isfinite(max_abs)
+                        and abs(total - required_total) <= Fraction((len(targets) + 1) * ulp(max_abs))
+                    ):
                         if required_total == _ZERO:
                             raise UnsupportedProblem(
                                 f"zero {stack_label} exterior displacement requires neutral total charge"
@@ -223,6 +232,26 @@ def _solve_coupling(
                             f"zero {stack_label} exterior displacement requires conductor charges "
                             "to balance enclosed cavity charge"
                         )
+                    # Absorb the tiny rounding residual into a nonzero group with finest ULP
+                    # resolution (never polluting a zero-charge gauge conductor), preferring
+                    # an exact binary64 result so float charge sums also balance to 0.0.
+                    residual = total - required_total
+                    nonzero_groups = sorted(
+                        (idx for idx, q in targets.items() if q != _ZERO),
+                        key=lambda idx: abs(targets[idx]),
+                    )
+                    if nonzero_groups:
+                        def _is_exact_f64(val: Fraction) -> bool:
+                            try:
+                                return Fraction(float(val)) == val
+                            except OverflowError:
+                                return False
+
+                        pick = next(
+                            (idx for idx in nonzero_groups if _is_exact_f64(targets[idx] - residual)),
+                            nonzero_groups[0],
+                        )
+                        targets[pick] -= residual
             ref_id = (
                 reference.plate_id if type(reference) is PlanarVoltageReference
                 else (reference.conductor_id if type(reference) is CylindricalVoltageReference else None)

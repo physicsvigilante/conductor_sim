@@ -18,6 +18,7 @@ from types import MappingProxyType
 from .cylindrical_stack import (
     CylindricalStackProblem,
     CylindricalStackSolution,
+    _build_cylindrical_coupling,
     _solve_cylindrical_stack,
 )
 from .model import FixedNetCharge, FixedPotential, Grounded
@@ -441,12 +442,7 @@ def _block_coupling(block: CoupledStackBlock) -> _Coupling:
         )
         return _solve_planar_stack(dummy)._state.coupling
     if isinstance(stack, CylindricalStackProblem):
-        dummy = replace(
-            stack,
-            groups=tuple(ConductorGroup((cid,), Grounded()) for cid in stack.conductor_ids),
-            voltage_reference=None,
-        )
-        return _solve_cylindrical_stack(dummy)._state.coupling
+        return _build_cylindrical_coupling(stack)[0]
     dummy = replace(
         stack,
         groups=tuple(ConductorGroup((cid,), Grounded()) for cid in stack.conductor_ids),
@@ -1186,10 +1182,10 @@ def solve_capacitive_network(problem: CapacitiveNetworkProblem) -> CapacitiveNet
     return _solve_network_core(problem)
 
 
-def _passive_unit_excitation(
+def _passive_unit_excitation_exact(
     problem: CapacitiveNetworkProblem, node_a: str, node_b: str
-) -> tuple[CapacitiveNetworkSolution | None, Fraction]:
-    """Apply a unit 1 V test source between node_a (+) and node_b (-) on a passive network."""
+) -> tuple[dict[str, Fraction] | None, Fraction, tuple[str, ...]]:
+    """Solve a unit 1 V passive excitation purely in exact Fraction arithmetic without binary64 rounding."""
     if type(problem) is not CapacitiveNetworkProblem:
         raise UnsupportedProblem("expected a CapacitiveNetworkProblem")
     _validate_node_name(node_a, "node_a")
@@ -1219,26 +1215,32 @@ def _passive_unit_excitation(
     if sa == sb:
         raise UnsupportedProblem("terminals are shorted together by closed switches; equivalent capacitance is unbounded")
 
-    # Build passive adjacency to find connected components; pin one node per unused floating component
     n_super = len(super_members)
+    c_mat = [[_ZERO] * n_super for _ in range(n_super)]
     adj: list[set[int]] = [set() for _ in range(n_super)]
+
+    def add_cap_edge(u: int, v: int, cap: Fraction) -> None:
+        if u == v:
+            return
+        c_mat[u][u] += cap
+        c_mat[v][v] += cap
+        c_mat[u][v] -= cap
+        c_mat[v][u] -= cap
+        adj[u].add(v)
+        adj[v].add(u)
+
     for cap in problem.capacitors:
-        u, v = node_to_super[cap.node_a], node_to_super[cap.node_b]
-        if u != v:
-            adj[u].add(v)
-            adj[v].add(u)
+        add_cap_edge(node_to_super[cap.node_a], node_to_super[cap.node_b], Fraction(cap.capacitance_f))
     for block in problem.blocks:
         coupling = _block_coupling(block)
         ids = block.stack.plate_ids if isinstance(block.stack, PlanarStackProblem) else block.stack.conductor_ids
         term_supers = [node_to_super[block.terminal_nodes[cid]] for cid in ids]
         inf_super = node_to_super[block.infinity_node] if block.infinity_node is not None else None
-        for i, j, _ in coupling.edges():
+        for i, j, c_edge in coupling.edges():
             u = term_supers[i]
             v = term_supers[j] if j is not None else inf_super
             assert v is not None
-            if u != v:
-                adj[u].add(v)
-                adj[v].add(u)
+            add_cap_edge(u, v, c_edge)
 
     visited = [False] * n_super
     comp_of = [-1] * n_super
@@ -1258,42 +1260,70 @@ def _passive_unit_excitation(
                     visited[nxt] = True
                     queue.append(nxt)
 
-    if comp_of[sa] != comp_of[sb]:
-        return None, _ZERO
-
-    # Ground node_b and any disconnected passive islands (zero current flows into disconnected islands)
     grounds = [node_b]
     for cid, rep_node in enumerate(comp_rep):
         if cid != comp_of[sb]:
             grounds.append(rep_node)
 
-    zero_caps = tuple(replace(c, initial_charge_c=0.0) for c in problem.capacitors)
-    zero_blocks = tuple(replace(b, initial_charges_c=None) for b in problem.blocks)
-    test_src = VoltageSource("__m47_unit_test_source__", node_a, node_b, 1.0)
-    probe_prob = CapacitiveNetworkProblem(
-        capacitors=zero_caps,
-        blocks=zero_blocks,
-        sources=(test_src,),
-        switches=problem.switches,
-        ground_nodes=tuple(grounds),
-    )
-    sol = _solve_network_core(probe_prob)
-    # Exact C_eq = Q_test / 1 V = 2 * U_final / (1 V)^2 (also equals q_source exactly)
-    c_eq_exact = 2 * sol._final_energy_exact
-    return sol, c_eq_exact
+    if comp_of[sa] != comp_of[sb]:
+        return None, _ZERO, tuple(grounds)
+
+    # Assemble exact MNA system for V(node_a) - V(node_b) = 1 V with grounds pinned at 0 V
+    ground_supers: list[int] = []
+    seen_gs: set[int] = set()
+    for g in grounds:
+        gs = node_to_super[g]
+        if gs not in seen_gs:
+            seen_gs.add(gs)
+            ground_supers.append(gs)
+
+    b_rows: list[list[Fraction]] = []
+    v_rhs: list[Fraction] = []
+    for gs in ground_supers:
+        row = [_ZERO] * n_super
+        row[gs] = _ONE
+        b_rows.append(row)
+        v_rhs.append(_ZERO)
+    src_row = [_ZERO] * n_super
+    src_row[sa] = _ONE
+    src_row[sb] = -_ONE
+    b_rows.append(src_row)
+    v_rhs.append(_ONE)
+
+    n_const = len(b_rows)
+    dim = n_super + n_const
+    mna = [[_ZERO] * dim for _ in range(dim)]
+    rhs = [_ZERO] * dim
+    for i in range(n_super):
+        for j in range(n_super):
+            mna[i][j] = c_mat[i][j]
+    for k in range(n_const):
+        for j in range(n_super):
+            val = b_rows[k][j]
+            if val != _ZERO:
+                mna[j][n_super + k] = -val
+                mna[n_super + k][j] = val
+        rhs[n_super + k] = v_rhs[k]
+
+    sol_vec = _solve_linear(mna, rhs, exact=True)
+    v_super = tuple(sol_vec[:n_super])
+    q_test = sol_vec[n_super + n_const - 1]
+    node_v_exact = {n: v_super[node_to_super[n]] for n in nodes}
+    # For a 1 V test source on an uncharged passive network, C_eq = Q_test / 1 V exactly.
+    return node_v_exact, q_test, tuple(grounds)
 
 
 def equivalent_capacitance_f(problem: CapacitiveNetworkProblem, node_a: str, node_b: str) -> float:
     """Compute exact passive equivalent capacitance (in farads) between ``node_a`` and ``node_b``."""
-    _, c_eq_exact = _passive_unit_excitation(problem, node_a, node_b)
+    _, c_eq_exact, _ = _passive_unit_excitation_exact(problem, node_a, node_b)
     return _representable(c_eq_exact, "equivalent capacitance")
 
 
 def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, node_b: str) -> float:
     """Compute exact maximum safe DC voltage across ``(node_a, node_b)`` for an uncharged passive network.
 
-    Returns the largest binary64 float ``<=`` the exact rational breakdown limit so solving at
-    the returned voltage never exceeds any branch's ``breakdown_voltage_v``.
+    Returns the largest binary64 float ``<=`` the exact rational breakdown limit that solves
+    cleanly within binary64 without triggering any capacitor or coaxial dielectric violation.
     """
     if type(problem) is not CapacitiveNetworkProblem:
         raise UnsupportedProblem("expected a CapacitiveNetworkProblem")
@@ -1310,29 +1340,30 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
             "max_safe_terminal_voltage_v requires an initially uncharged passive network; "
             "precharged networks have asymmetric +/- breakdown limits"
         )
-    sol, _ = _passive_unit_excitation(problem, node_a, node_b)
-    if sol is None:
+    node_v_exact, _, grounds = _passive_unit_excitation_exact(problem, node_a, node_b)
+    if node_v_exact is None:
         raise UnsupportedProblem("terminals are disconnected; safe terminal voltage is unbounded by the network")
     limits: list[Fraction] = []
     for cap in problem.capacitors:
         if cap.breakdown_voltage_v is None:
             continue
-        dv = abs(sol._node_voltages_exact[cap.node_a] - sol._node_voltages_exact[cap.node_b])
+        dv = abs(node_v_exact[cap.node_a] - node_v_exact[cap.node_b])
         if dv > _ZERO:
             limits.append(Fraction(cap.breakdown_voltage_v) / dv)
     for block in problem.blocks:
         if not isinstance(block.stack, CylindricalStackProblem):
             continue
-        bsol = sol.stack_results[block.block_id]
-        assert isinstance(bsol, CylindricalStackSolution)
-        for g, sublayers in enumerate(bsol._gap_sublayers):
-            q_enc = abs(bsol._state.right_faces[g])
+        coupling, gap_sublayers, _len_f, two_pi_eps0_l, *_ = _build_cylindrical_coupling(block.stack)
+        v_blk = tuple(node_v_exact[block.terminal_nodes[cid]] for cid in block.stack.conductor_ids)
+        _, right_faces = coupling.face_charges(v_blk)
+        for g, sublayers in enumerate(gap_sublayers):
+            q_enc = abs(right_faces[g])
             if q_enc == _ZERO:
                 continue
             for lo, _hi, kappa, _ln_r, _s_layer, bd_exact in sublayers:
                 if bd_exact is None:
                     continue
-                e_unit = q_enc / (bsol._two_pi_eps0_l * kappa * lo)
+                e_unit = q_enc / (two_pi_eps0_l * kappa * lo)
                 if e_unit > _ZERO:
                     limits.append(bd_exact / e_unit)
     if not limits:
@@ -1341,12 +1372,27 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
         )
     v_exact = min(limits)
     if v_exact > Fraction(sys.float_info.max):
-        return sys.float_info.max
-    v_float = float(v_exact)
-    if Fraction(v_float) > v_exact:
-        v_float = nextafter(v_float, 0.0)
-    if v_float == 0.0 and v_exact > _ZERO:
-        raise UnsupportedProblem("maximum safe terminal voltage outside the binary64 range")
+        v_float = sys.float_info.max
+    else:
+        v_float = float(v_exact)
+        if Fraction(v_float) > v_exact:
+            v_float = nextafter(v_float, 0.0)
+        if v_float == 0.0 and v_exact > _ZERO:
+            raise UnsupportedProblem("maximum safe terminal voltage outside the binary64 range")
+
+    # Verify the returned safe voltage actually solves cleanly within binary64 without violation.
+    zero_caps = tuple(replace(c, initial_charge_c=0.0) for c in problem.capacitors)
+    zero_blocks = tuple(replace(b, initial_charges_c=None) for b in problem.blocks)
+    verify_prob = CapacitiveNetworkProblem(
+        capacitors=zero_caps,
+        blocks=zero_blocks,
+        sources=(VoltageSource("__m47_safe_verify_source__", node_a, node_b, v_float),),
+        switches=problem.switches,
+        ground_nodes=grounds,
+    )
+    verify_sol = _solve_network_core(verify_prob)
+    if verify_sol.breakdown_violations:
+        raise UnsupportedProblem("maximum safe terminal voltage could not be certified without breakdown")
     return v_float
 
 

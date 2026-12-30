@@ -222,7 +222,13 @@ class CylindricalStackProblem:
             normalized_layers = tuple(
                 tuple(row) if isinstance(row, (tuple, list)) else row for row in self.gap_layers
             )
-            _validated_gap_layers(normalized_layers, spans, "cylindrical stack")
+            validated_layers = _validated_gap_layers(normalized_layers, spans, "cylindrical stack")
+            for g, sublayers in enumerate(validated_layers):
+                for lo, hi, _kappa in sublayers:
+                    if float(lo) >= float(hi):
+                        raise UnsupportedProblem(
+                            f"cylindrical stack gap {g} has dielectric layer boundaries indistinguishable in binary64"
+                        )
 
         if self.breakdown_field_v_per_m is not None and self.layer_breakdown_fields_v_per_m is not None:
             raise UnsupportedProblem(
@@ -452,12 +458,18 @@ class CylindricalStackSolution:
         )
 
 
-def _solve_cylindrical_stack(
+def _build_cylindrical_coupling(
     problem: CylindricalStackProblem,
-    initial_charges: tuple[Fraction, ...] | None = None,
-    *,
-    fixed_voltages: tuple[Fraction, ...] | None = None,
-) -> CylindricalStackSolution:
+) -> tuple[
+    _Coupling,
+    tuple[tuple[tuple[Fraction, Fraction, Fraction, Fraction, Fraction, Fraction | None], ...], ...],
+    Fraction,
+    Fraction,
+    Fraction,
+    Fraction,
+    Fraction,
+]:
+    """Assemble exact rational _Coupling and per-gap dielectric sublayers without binary64 rounding."""
     conductors = problem.conductors
     length_f = Fraction(problem.length_m)
     eps0 = Fraction(EPSILON_0)
@@ -482,6 +494,10 @@ def _solve_cylindrical_stack(
         sub = []
         s_gap = _ZERO
         for idx, (lo, hi, kappa) in enumerate(layers):
+            if float(lo) >= float(hi):
+                raise UnsupportedProblem(
+                    f"cylindrical stack gap {g} has dielectric layer boundaries indistinguishable in binary64"
+                )
             ln_r = _ln_ratio_fraction(lo, hi)
             s_layer = ln_r / (two_pi_eps0_l * kappa)
             s_gap += s_layer
@@ -496,12 +512,42 @@ def _solve_cylindrical_stack(
 
     lambda_axis = Fraction(problem.axial_line_charge_c_per_m)
     q_axis = lambda_axis * length_f
-    q_axis_dec = Fraction(str(problem.axial_line_charge_c_per_m)) * Fraction(str(problem.length_m))
     coupling = _Coupling(
         tuple(_Gap(elastance) for elastance in gap_elastances),
         exterior=None,
         first_left_induced_c=-q_axis,
     )
+    return (
+        coupling,
+        tuple(gap_sublayers_list),
+        length_f,
+        two_pi_eps0_l,
+        two_pi_eps_bg,
+        two_pi_l,
+        lambda_axis,
+    )
+
+
+def _solve_cylindrical_stack(
+    problem: CylindricalStackProblem,
+    initial_charges: tuple[Fraction, ...] | None = None,
+    *,
+    fixed_voltages: tuple[Fraction, ...] | None = None,
+    conserved_fixed_groups: frozenset[int] = frozenset(),
+) -> CylindricalStackSolution:
+    conductors = problem.conductors
+    eps0 = Fraction(EPSILON_0)
+    (
+        coupling,
+        gap_sublayers,
+        length_f,
+        two_pi_eps0_l,
+        two_pi_eps_bg,
+        two_pi_l,
+        lambda_axis,
+    ) = _build_cylindrical_coupling(problem)
+
+    q_axis_dec = Fraction(str(problem.axial_line_charge_c_per_m)) * Fraction(str(problem.length_m))
     if fixed_voltages is not None:
         left_f, right_f = coupling.face_charges(fixed_voltages)
         state = _State(
@@ -521,6 +567,7 @@ def _solve_cylindrical_stack(
             reference_type=CylindricalVoltageReference,
             stack_label="cylindrical",
             decimal_required_total=-q_axis_dec,
+            conserved_fixed_groups=conserved_fixed_groups,
         )
 
     results = []
@@ -556,7 +603,7 @@ def _solve_cylindrical_stack(
     interfaces: list[DielectricInterfaceCharge] = []
     violations: list[str] = []
 
-    for g, (q_enc, sublayers) in enumerate(zip(gap_q_exact, gap_sublayers_list)):
+    for g, (q_enc, sublayers) in enumerate(zip(gap_q_exact, gap_sublayers)):
         for idx, (lo, hi, kappa, _ln_r, _s_layer, bd_exact) in enumerate(sublayers):
             d_in = q_enc / (two_pi_l * lo)
             d_out = q_enc / (two_pi_l * hi)
@@ -657,7 +704,7 @@ def _solve_cylindrical_stack(
         _two_pi_eps0_l=two_pi_eps0_l,
         _two_pi_eps_bg=two_pi_eps_bg,
         _lambda_axis_exact=lambda_axis,
-        _gap_sublayers=tuple(gap_sublayers_list),
+        _gap_sublayers=gap_sublayers,
     )
 
 
@@ -696,36 +743,33 @@ def max_safe_coaxial_voltage_v(
 
     from .model import FixedNetCharge, FixedPotential, Grounded
 
-    groups = []
-    for cid in ids:
-        if cid == conductor_a:
-            groups.append(ConductorGroup((cid,), FixedPotential(1.0)))
-        elif cid == conductor_b:
-            groups.append(ConductorGroup((cid,), Grounded()))
-        else:
-            groups.append(ConductorGroup((cid,), FixedNetCharge(0.0)))
-
-    probe = CylindricalStackProblem(
-        conductors=problem.conductors,
-        length_m=problem.length_m,
-        groups=tuple(groups),
-        d_outer_c_per_m2=0.0,
-        permittivity_f_per_m=problem.permittivity_f_per_m,
-        gap_layers=problem.gap_layers,
-        breakdown_field_v_per_m=problem.breakdown_field_v_per_m,
-        layer_breakdown_fields_v_per_m=problem.layer_breakdown_fields_v_per_m,
+    # Solve the unit-1V passive excitation purely in exact Fraction arithmetic so extreme
+    # geometries never overflow binary64 during the intermediate 1V probe.
+    coupling, gap_sublayers, _len_f, two_pi_eps0_l, *_ = _build_cylindrical_coupling(problem)
+    unit_groups = tuple(
+        ConductorGroup(
+            (cid,),
+            FixedPotential(1.0) if cid == conductor_a else (Grounded() if cid == conductor_b else FixedNetCharge(0.0)),
+        )
+        for cid in ids
     )
-    sol = _solve_cylindrical_stack(probe)
+    unit_state = _solve_coupling(
+        coupling,
+        ids,
+        unit_groups,
+        reference_type=CylindricalVoltageReference,
+        stack_label="cylindrical",
+    )
 
     limits: list[Fraction] = []
-    for g, sublayers in enumerate(sol._gap_sublayers):
-        q_enc = abs(sol._state.right_faces[g])
+    for g, sublayers in enumerate(gap_sublayers):
+        q_enc = abs(unit_state.right_faces[g])
         if q_enc == _ZERO:
             continue
         for lo, _hi, kappa, _ln_r, _s_layer, bd_exact in sublayers:
             if bd_exact is None:
                 continue
-            e_unit = q_enc / (sol._two_pi_eps0_l * kappa * lo)
+            e_unit = q_enc / (two_pi_eps0_l * kappa * lo)
             if e_unit > _ZERO:
                 limits.append(bd_exact / e_unit)
 
@@ -735,10 +779,33 @@ def max_safe_coaxial_voltage_v(
         )
     v_exact = min(limits)
     if v_exact > Fraction(sys.float_info.max):
-        return sys.float_info.max
-    v_float = float(v_exact)
-    if Fraction(v_float) > v_exact:
-        v_float = nextafter(v_float, 0.0)
-    if v_float == 0.0 and v_exact > _ZERO:
-        raise UnsupportedProblem("maximum safe coaxial voltage outside the binary64 range")
+        v_float = sys.float_info.max
+    else:
+        v_float = float(v_exact)
+        if Fraction(v_float) > v_exact:
+            v_float = nextafter(v_float, 0.0)
+        if v_float == 0.0 and v_exact > _ZERO:
+            raise UnsupportedProblem("maximum safe coaxial voltage outside the binary64 range")
+
+    # Verify the returned safe voltage actually solves cleanly within binary64 without violation.
+    verify_groups = tuple(
+        ConductorGroup(
+            (cid,),
+            FixedPotential(v_float) if cid == conductor_a else (Grounded() if cid == conductor_b else FixedNetCharge(0.0)),
+        )
+        for cid in ids
+    )
+    verify_prob = CylindricalStackProblem(
+        conductors=problem.conductors,
+        length_m=problem.length_m,
+        groups=verify_groups,
+        d_outer_c_per_m2=0.0,
+        permittivity_f_per_m=problem.permittivity_f_per_m,
+        gap_layers=problem.gap_layers,
+        breakdown_field_v_per_m=problem.breakdown_field_v_per_m,
+        layer_breakdown_fields_v_per_m=problem.layer_breakdown_fields_v_per_m,
+    )
+    verify_sol = _solve_cylindrical_stack(verify_prob)
+    if verify_sol.breakdown_violations:
+        raise UnsupportedProblem("maximum safe coaxial voltage could not be certified without breakdown")
     return v_float

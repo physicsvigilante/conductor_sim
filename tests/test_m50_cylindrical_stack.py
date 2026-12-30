@@ -710,3 +710,137 @@ class TestVisualsFacadeAndExample:
         assert (tmp_path / "coaxial_cable_report.html").is_file()
         assert (tmp_path / "coaxial_optimal_radius_sweep.html").is_file()
         assert "Optimal inner radius" in proc.stdout
+
+
+class TestSolV1RegressionProbes:
+    def test_safe_voltage_refuses_unsolvable_overflow_and_underflow_limits(self):
+        # P1: safe-voltage APIs must never return a voltage whose solve fails on overflow or underflow
+        for length, rating in ((1e300, 1e100), (1.0, 1e-320)):
+            stack = CylindricalStackProblem(
+                (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+                length,
+                (ConductorGroup(("a",), FixedPotential(1.0)), ConductorGroup(("b",), Grounded())),
+                breakdown_field_v_per_m=rating,
+            )
+            with pytest.raises(UnsupportedProblem):
+                max_safe_coaxial_voltage_v(stack, "a", "b")
+            net = CapacitiveNetworkProblem(
+                blocks=(CoupledStackBlock("coax", stack, {"a": "A", "b": "G"}),),
+                capacitors=(CapacitorBranch("lump", "A", "G", 1.0),),
+            )
+            with pytest.raises(UnsupportedProblem):
+                max_safe_terminal_voltage_v(net, "A", "G")
+
+    def test_unit_probe_does_not_overflow_when_actual_safe_voltage_is_solvable(self):
+        # P2 #2: tiny radii where 1V overflows breakdown margin, yet actual safe voltage ~6.93e-151 V solves cleanly
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1e-310), ConcentricConductor("b", 2e-310, 2e-310)),
+            1.0,
+            (ConductorGroup(("a",), FixedPotential(1.0)), ConductorGroup(("b",), Grounded())),
+            breakdown_field_v_per_m=1e160,
+        )
+        v_safe = max_safe_coaxial_voltage_v(stack, "a", "b")
+        assert isclose(v_safe, 1e160 * 1e-310 * log(2.0), rel_tol=1e-14)
+        sol_safe = solve_cylindrical_stack(
+            replace(
+                stack,
+                groups=(ConductorGroup(("a",), FixedPotential(v_safe)), ConductorGroup(("b",), Grounded())),
+            )
+        )
+        assert sol_safe.breakdown_violations == ()
+
+        net = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("coax", stack, {"a": "A", "b": "G"}),),
+            capacitors=(CapacitorBranch("lump", "A", "G", 1.0),),
+        )
+        v_net = max_safe_terminal_voltage_v(net, "A", "G")
+        assert v_net == v_safe
+        sol_net = solve_model(
+            replace(net, sources=(VoltageSource("V", "A", "G", v_net),), ground_nodes=("G",))
+        )
+        assert sol_net.breakdown_violations == ()
+
+    def test_charge_only_1ulp_neutrality_preserves_zero_gauge_and_self_transition(self):
+        # P2 #3: zero-charge gauge conductor stays exact 0 C and self-transition returns exact 0 J
+        stack = CylindricalStackProblem(
+            (
+                ConcentricConductor("a", 0.0, 1.0),
+                ConcentricConductor("b", 2.0, 2.0),
+                ConcentricConductor("c", 3.0, 3.0),
+            ),
+            1.0,
+            (
+                ConductorGroup(("a",), FixedNetCharge(0.0)),
+                ConductorGroup(("b",), FixedNetCharge(1e-9)),
+                ConductorGroup(("c",), FixedNetCharge(-nextafter(1e-9, 0.0))),
+            ),
+            voltage_reference=CylindricalVoltageReference("a", 0.0),
+        )
+        solved = solve_cylindrical_stack(stack)
+        assert solved.conductor_result("a").net_charge_c == 0.0
+        tr = quasistatic_stack_transition(solved, stack)
+        assert tr.external_work_j == 0.0
+        assert tr.delta_field_energy_j == 0.0
+        assert tr.energy_residual_j == 0.0
+
+    def test_extreme_unbalanced_axial_charge_raises_unsupported_not_overflow(self):
+        # P2 #4: extreme axial charge neutrality failure raises UnsupportedProblem, not raw OverflowError
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.25, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            2.0,
+            (
+                ConductorGroup(("a",), FixedNetCharge(-sys.float_info.max)),
+                ConductorGroup(("b",), FixedNetCharge(-1.0)),
+            ),
+            voltage_reference=CylindricalVoltageReference("b", 0.0),
+            axial_line_charge_c_per_m=sys.float_info.max,
+        )
+        with pytest.raises(UnsupportedProblem):
+            solve_cylindrical_stack(stack)
+
+    def test_report_handles_float_max_common_mode_and_rejects_malformed_records(self):
+        from copy import deepcopy
+        from math import ulp
+
+        # P2 #5: finite common-mode voltage at sys.float_info.max renders cleanly without overflow
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            1.0,
+            (ConductorGroup(("a", "b"), FixedPotential(sys.float_info.max)),),
+        )
+        html = render_html_report(solve_cylindrical_stack(stack))
+        assert "<svg" in html
+
+        # P2 #6: malformed profile lengths and non-bool exceeds_breakdown raise ValueError
+        rec = sample_cylindrical_stack_view(_basic_coax(breakdown_field_v_per_m=10.0))
+        bad_len = deepcopy(rec)
+        bad_len["states"][0]["profile"]["potential_v"].pop()
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(bad_len)
+
+        bad_flag = deepcopy(rec)
+        bad_flag["states"][0]["gap_layers"][0]["exceeds_breakdown"] = "false"
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(bad_flag)
+
+        # P2 #7a: sub-ULP dielectric layer split is explicitly refused rather than reporting zero width
+        width = ulp(1.0)
+        with pytest.raises(UnsupportedProblem):
+            CylindricalStackProblem(
+                (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", nextafter(1.0, float("inf")), 2.0)),
+                1.0,
+                (ConductorGroup(("a",), FixedPotential(1.0)), ConductorGroup(("b",), Grounded())),
+                gap_layers=((DielectricLayer(width / 4.0, 2.0), DielectricLayer(3.0 * width / 4.0, 3.0)),),
+            )
+
+        # P2 #7b: active axial line charge inside ulp(0.0) cavity never emits a finite field sample at r = 0
+        tiny_cav = CylindricalStackProblem(
+            (ConcentricConductor("a", ulp(0.0), 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            1.0,
+            (ConductorGroup(("a",), FixedPotential(0.0)), ConductorGroup(("b",), Grounded())),
+            axial_line_charge_c_per_m=ulp(0.0),
+        )
+        tiny_sol = solve_cylindrical_stack(tiny_cav)
+        tiny_prof = sample_cylindrical_stack_view(tiny_sol)["states"][0]["profile"]
+        for r_val, e_val in zip(tiny_prof["r_m"], tiny_prof["electric_field_v_per_m"]):
+            assert not (r_val == 0.0 and e_val is not None)

@@ -166,6 +166,7 @@ def _solve_planar_stack(
     initial_charges: tuple[Fraction, ...] | None = None,
     *,
     fixed_voltages: tuple[Fraction, ...] | None = None,
+    conserved_fixed_groups: frozenset[int] = frozenset(),
 ) -> PlanarStackSolution:
     positions = tuple(map(Fraction, problem.plate_positions_m))
     area = Fraction(problem.area_m2)
@@ -190,7 +191,8 @@ def _solve_planar_stack(
         state = _State(coupling, fixed_voltages, left_f, right_f, tuple(a + b for a, b in zip(left_f, right_f)))
     else:
         state = _solve_coupling(coupling, problem.plate_ids, problem.groups,
-                                reference=problem.voltage_reference, initial_charges=initial_charges)
+                                reference=problem.voltage_reference, initial_charges=initial_charges,
+                                conserved_fixed_groups=conserved_fixed_groups)
     results = tuple(PlanarPlateResult(name, _representable(v, "plate potential"),
                                       _representable(q, "plate charge"),
                                       _representable(a, "left-face charge"),

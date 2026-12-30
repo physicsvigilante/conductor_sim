@@ -198,6 +198,25 @@ def _same_reversible_topology(
     return True
 
 
+def _conserved_fixed_group_indices(
+    before_groups: tuple[ConductorGroup, ...],
+    after_groups: tuple[ConductorGroup, ...],
+) -> frozenset[int]:
+    """Return after_groups indices whose FixedNetCharge matches before_groups identically."""
+    before_map = {frozenset(g.members): g.constraint for g in before_groups}
+    matched: list[int] = []
+    for idx, g in enumerate(after_groups):
+        c_after = g.constraint
+        c_before = before_map.get(frozenset(g.members))
+        if (
+            type(c_after) is FixedNetCharge
+            and type(c_before) is FixedNetCharge
+            and c_after.charge_c == c_before.charge_c
+        ):
+            matched.append(idx)
+    return frozenset(matched)
+
+
 def quasistatic_stack_transition(
     before: _Solution, after_problem: _Problem,
 ) -> QuasistaticTransitionResult:
@@ -235,7 +254,8 @@ def quasistatic_stack_transition(
                 "terminal voltages; use switch_conductor_stack for switching"
             )
         ids = before.problem.plate_ids
-        after = _solve_planar_stack(after_problem, before._state.charges)
+        conserved = _conserved_fixed_group_indices(before.problem.groups, after_problem.groups)
+        after = _solve_planar_stack(after_problem, before._state.charges, conserved_fixed_groups=conserved)
         idealization = "endpoint-capacitance-work (fringe-free; no partial lateral insertion 1D field claims)"
     elif type(before) is CylindricalStackSolution:
         if type(after_problem) is not CylindricalStackProblem:
@@ -250,7 +270,8 @@ def quasistatic_stack_transition(
                 "terminal voltages; use switch_conductor_stack for switching"
             )
         ids = before.problem.conductor_ids
-        after = _solve_cylindrical_stack(after_problem, before._state.charges)
+        conserved = _conserved_fixed_group_indices(before.problem.groups, after_problem.groups)
+        after = _solve_cylindrical_stack(after_problem, before._state.charges, conserved_fixed_groups=conserved)
         idealization = "endpoint-capacitance-work (fringe-free coaxial cylindrical model)"
     else:
         raise UnsupportedProblem("quasi-static transition requires a solved spherical, planar, or cylindrical stack")
