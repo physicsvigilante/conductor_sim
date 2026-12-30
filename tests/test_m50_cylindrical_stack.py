@@ -1148,3 +1148,26 @@ class TestSolV4RegressionProbes:
         assert tuple(c.net_charge_c for c in sol_rev.conductor_results) == (-5 * u, -5 * u)
         assert sol_fwd.gap_enclosed_charges_c == sol_rev.gap_enclosed_charges_c
         assert sol_fwd.conductor_result("a").potential_v == sol_rev.conductor_result("a").potential_v
+
+    def test_unequal_subnormal_cavity_balance_leaves_smaller_shell_untouched(self):
+        from math import ulp
+
+        # v7 P2: (-9*u, -u) with L=1.9375 and axial 5*u -> exact -9.6875*u; only the unique max
+        # shell (-9*u) absorbs -0.3125*u, leaving -u untouched so Q_b / L = -(16/31)*u does not underflow.
+        u = ulp(0.0)
+        shells = (ConcentricConductor("a", 0.01, 0.02), ConcentricConductor("b", 0.03, 0.04))
+        groups = (
+            ConductorGroup(("a",), FixedNetCharge(-9 * u)),
+            ConductorGroup(("b",), FixedNetCharge(-u)),
+        )
+        for order in (groups, groups[::-1]):
+            sol = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells, 1.9375, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=5 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert sol.conductor_result("a").net_charge_c == -9 * u
+            assert sol.conductor_result("b").net_charge_c == -u
+            assert sol.gap_linear_charge_densities_c_per_m == (u,)

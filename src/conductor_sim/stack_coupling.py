@@ -282,9 +282,11 @@ def _solve_coupling(
                         )
                         targets[pick] -= residual
                     elif exact_rounded_cavity_balance:
-                        # Distribute the <= 0.5 ULP cavity-balance rounding residual proportionally
-                        # by |q| across all eligible groups (order-invariant, preserves every
-                        # rounded authored charge, and never overflows binary64).
+                        # Reconcile the <= 0.5 ULP cavity-balance rounding residual in an
+                        # order-invariant way: first split evenly across all tied maximum-magnitude
+                        # groups (leaving smaller groups untouched when that preserves every
+                        # rounded authored charge); only if a unique odd maximum hits an exact
+                        # 0.5-ULP tie, fall back to proportional |q| distribution across elig.
                         elig = [
                             idx for idx, q in targets.items()
                             if abs(q) >= 2 * abs_res and _is_finite_f64(q - residual)
@@ -296,9 +298,20 @@ def _solve_coupling(
                                 f"zero {stack_label} exterior displacement requires conductor charges "
                                 "to balance enclosed cavity charge"
                             )
-                        weight_sum = sum((abs(targets[idx]) for idx in elig), _ZERO)
-                        for idx in elig:
-                            targets[idx] -= residual * abs(targets[idx]) / weight_sum
+                        max_mag = max(abs(targets[idx]) for idx in elig)
+                        top = [idx for idx in elig if abs(targets[idx]) == max_mag]
+                        share = residual / len(top)
+                        if all(
+                            _is_finite_f64(targets[idx] - share)
+                            and float(targets[idx] - share) == float(targets[idx])
+                            for idx in top
+                        ):
+                            for idx in top:
+                                targets[idx] -= share
+                        else:
+                            weight_sum = sum((abs(targets[idx]) for idx in elig), _ZERO)
+                            for idx in elig:
+                                targets[idx] -= residual * abs(targets[idx]) / weight_sum
                     else:
                         if required_total == _ZERO:
                             raise UnsupportedProblem(
