@@ -144,7 +144,7 @@ def _locate_extremum(
 
 def find_1d_equilibria(
     spec: Motion1DSpec,
-    backend,
+    backend=None,
     *,
     displacement_bounds_m: tuple[float, float] | None = None,
     scan_samples: int = 129,
@@ -152,14 +152,19 @@ def find_1d_equilibria(
     """Locate 1D force equilibria and local linear stability along a certified Motion1DSpec axis.
 
     Uses the exact same responding-conductor backend, force_energy provider, symmetry
-    qualification, and optional UniformGravity as integrate_motion_1d. For semi-infinite
-    vacuum intervals (e.g., single plane or exterior solid sphere), supply explicit finite
-    displacement_bounds_m=(s_min, s_max) strictly inside the surface-guard domain.
+    qualification, and optional UniformGravity as integrate_motion_1d. When ``backend`` is
+    omitted (``None``), selects the qualified off-center analytical backend automatically.
+    For semi-infinite vacuum intervals (e.g., single plane or exterior solid sphere), supply
+    explicit finite displacement_bounds_m=(s_min, s_max) strictly inside the surface-guard domain.
     """
     if not isinstance(spec, Motion1DSpec):
         raise TypeError("spec must be Motion1DSpec")
     if isinstance(scan_samples, bool) or not isinstance(scan_samples, int) or not 9 <= scan_samples <= 4097:
         raise ValueError("scan_samples must be an integer between 9 and 4097")
+    if backend is None:
+        from .facade import _select_analytical_backend
+
+        backend = _select_analytical_backend(spec.problem, for_motion=True)
 
     domain = _geometry(spec)
     safe_lo = domain.lower + domain.guard

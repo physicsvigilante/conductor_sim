@@ -25,7 +25,7 @@ from .model import (
     SphericalShell,
     SolidSphere,
 )
-from .solver import ConductorResult, ElectrostaticBackend, FieldSolution, SingularField, UnsupportedProblem
+from .solver import ConductorResult, ElectrostaticBackend, FieldSolution, OutsideDomain, SingularField, UnsupportedProblem
 
 __all__ = [
     "EPSILON_0",
@@ -309,6 +309,16 @@ from .dipole_motion import DipoleMotionResult, DipoleMotionSpec, integrate_dipol
 from .dipoles import DipoleModel, RigidDipole, observe_dipole
 from .structural_scenarios import NamedSource
 from .visualization import SliceSpec
+from .parameter_sweep import (
+    ParameterExtremum,
+    ParameterRoot,
+    ParameterSignChange,
+    ParameterSweepResult,
+    ParameterSweepSample,
+    render_parameter_sweep_html,
+    sweep_parameter,
+    write_parameter_sweep_html,
+)
 from .facade import (
     describe_capabilities,
     export_html_report,
@@ -337,6 +347,9 @@ __all__ += [
     "sample_capacitive_network_view", "render_capacitive_network_html", "write_capacitive_network_html",
     "NamedSource", "RigidDipole", "DipoleModel", "observe_dipole",
     "DipoleMotionSpec", "DipoleMotionResult", "integrate_dipole_motion", "SliceSpec",
+    "ParameterSweepSample", "ParameterRoot", "ParameterSignChange", "ParameterExtremum", "ParameterSweepResult",
+    "sweep_parameter", "render_parameter_sweep_html", "write_parameter_sweep_html",
+    "OutsideDomain",
     "describe_capabilities", "find_capabilities", "llm_authoring_guide",
     "solve_model", "summarize_result", "render_html_report", "export_html_report",
 ]
