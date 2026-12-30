@@ -611,3 +611,17 @@ def test_m49_sol_v7_reproducers():
     assert res_osc.roots == ()
     assert len(res_osc.unresolved_sign_changes) == 1024
     assert elapsed < 1.0
+
+
+def test_m49_sol_v8_reproducer():
+    # Smooth crossing whose coarse grid endpoints sit near other zeros (residuals ~1e-30)
+    # converges from its interior bisection peak (~1e-2) and must NOT be misclassified as a pole.
+    for fn in (
+        lambda x: (x * x - 0.5) * ((x * (1.0 - x)) ** 2 + 1e-30),
+        lambda x: (x * x - 0.5) * ((x * (1.0 - x) * (x - 2.0)) ** 2 + 1e-30),
+    ):
+        for ns in (3, 5):
+            res = sweep_parameter(fn, (0.0, 2.0), num_samples=ns, target=0.0, find_extrema=False)
+            assert len(res.roots) == 1
+            assert res.unresolved_sign_changes == ()
+            assert isclose(res.roots[0].parameter, sqrt(0.5), rel_tol=1e-15)

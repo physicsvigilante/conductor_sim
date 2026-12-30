@@ -193,6 +193,7 @@ class _BracketCandidate:
     s_right: Fraction | None
     y_left: float | None
     y_right: float | None
+    mid_probes: tuple[tuple[float, Fraction], ...]
 
 
 def _probe_adjacent_guards(
@@ -243,6 +244,7 @@ def _refine_root(
     if slo == shi:
         return None, None
 
+    mid_probes: list[tuple[float, Fraction]] = []
     for _ in range(2200):
         mid = _midpoint(lo, hi)
         if not (lo < mid < hi):
@@ -257,6 +259,7 @@ def _refine_root(
         if smid == 0:
             _probe_adjacent_guards(evaluator, mid, seg_lo, seg_hi, seg_values, discovered_refusals)
             return ParameterRoot(mid, ymid, 0.0, (mid, mid)), None
+        mid_probes.append((mid, abs(Fraction(ymid) - target_f)))
         if smid == slo:
             lo, ylo, slo = mid, ymid, smid
         else:
@@ -317,6 +320,7 @@ def _refine_root(
         s_right=s_right,
         y_left=y_left,
         y_right=y_right,
+        mid_probes=tuple(mid_probes),
     )
 
 
@@ -337,14 +341,23 @@ def _classify_bracket_candidate(
 
     min_final = min(cand.rlo, cand.rhi)
     max_final = max(cand.rlo, cand.rhi)
+    bracket_peak_res = max(
+        (res for p, res in cand.mid_probes if prev_refusal < p < next_refusal),
+        default=None,
+    )
+    converged_from_interior = (
+        bracket_peak_res is not None and max_final <= root_rtol_f * bracket_peak_res
+    )
 
     # 1. Local pole / divergence check against coarse bracket endpoints in this refusal-free component.
+    # If the coarse endpoints happened to sit near other zeros, convergence by <= root_rtol from a
+    # larger interior bisection probe distinguishes a smooth root from pole-like residual growth.
     local_cell_res: list[Fraction] = []
     if prev_refusal < cand.a < next_refusal and cand.ra0 > 0:
         local_cell_res.append(cand.ra0)
     if prev_refusal < cand.b < next_refusal and cand.rb0 > 0:
         local_cell_res.append(cand.rb0)
-    if local_cell_res and min_final > max(local_cell_res):
+    if local_cell_res and min_final > max(local_cell_res) and not converged_from_interior:
         return None, ParameterSignChange(
             (cand.lo, cand.hi),
             (cand.ylo, cand.yhi),
@@ -365,7 +378,10 @@ def _classify_bracket_candidate(
         comp_scale_cache[cache_key] = best_res
     cached_grid_scale = comp_scale_cache[cache_key]
 
-    if cached_grid_scale is not None:
+    if converged_from_interior:
+        assert bracket_peak_res is not None
+        comp_scale = max(cached_grid_scale, bracket_peak_res) if cached_grid_scale is not None else bracket_peak_res
+    elif cached_grid_scale is not None:
         comp_scale = cached_grid_scale
         if min_final > comp_scale:
             return None, ParameterSignChange(
