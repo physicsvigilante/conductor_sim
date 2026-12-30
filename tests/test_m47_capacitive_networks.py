@@ -842,6 +842,63 @@ def test_m47_sol_v2_reproducers():
     with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
         solve_planar_stack(b_ne.problem)
 
+    # 1e. Sol v4: all-non-exact planar with exact charges (2**54+1, 2**54+3, 2**54+1) & near-float-max (M-2**969, M+2**969)
+    pl3_exq = PlanarStackProblem(
+        ("A", "B", "C"),
+        (0.0, 1.0, 2.0),
+        1.0,
+        tuple(ConductorGroup((pid,), Grounded()) for pid in ("A", "B", "C")),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    sol_exq = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("EXQ", pl3_exq, {"A": "na", "B": "nb", "C": "nc"}),),
+            sources=(
+                VoltageSource("V0", "nref", "gnd", float(2**54)),
+                VoltageSource("Va", "na", "nref", 1.0),
+                VoltageSource("Vb", "nb", "na", 2.0),
+                VoltageSource("Vc", "nc", "nref", 1.0),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_exq = sol_exq.stack_results["EXQ"]
+    assert quasistatic_stack_transition(b_exq, b_exq.problem).external_work_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b_exq.problem)
+
+    big_m = sys.float_info.max
+    step = float(2**969)
+    pl2_max = PlanarStackProblem(
+        ("A", "B"),
+        (0.0, 1.0),
+        float(2**-1000),
+        (ConductorGroup(("A",), Grounded()), ConductorGroup(("B",), Grounded())),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    # Build two-plate network at exact (M - 2**969, M + 2**969) via midpoint M and +/- 2**969
+    sol_max = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("MAX", pl2_max, {"A": "na", "B": "nb"}),),
+            sources=(
+                VoltageSource("Vm", "nm", "gnd", big_m),
+                VoltageSource("Va", "nm", "na", step),
+                VoltageSource("Vb", "nb", "nm", step),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_max = sol_max.stack_results["MAX"]
+    qs_max = quasistatic_stack_transition(b_max, b_max.problem)
+    assert qs_max.external_work_j == 0.0
+    assert qs_max.delta_field_energy_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b_max.problem)
+
     # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
     p_sub = CapacitiveNetworkProblem(
         capacitors=(

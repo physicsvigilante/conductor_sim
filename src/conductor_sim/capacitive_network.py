@@ -929,10 +929,18 @@ def _solve_network_core(
                 for pid, vf, ve, qf, qe in zip(stack.plate_ids, v_floats, v_blk, q_floats, q_blk)
             )
             has_fixed_v = any(type(g.constraint) is FixedPotential for g in solved_groups)
+            if not has_fixed_v:
+                # No plate has a lossless binary64 potential: anchor the transition gauge at 0 V
+                # (avoiding float-max overflow) and mark plate 0 Floating so standalone re-solve
+                # refuses rather than returning shifted potentials.
+                solved_groups = (
+                    ConductorGroup((stack.plate_ids[0],), Floating()),
+                    *solved_groups[1:],
+                )
             solved_stack = replace(
                 stack,
                 groups=solved_groups,
-                voltage_reference=None if has_fixed_v else PlanarVoltageReference(stack.plate_ids[0], v_floats[0]),
+                voltage_reference=None if has_fixed_v else PlanarVoltageReference(stack.plate_ids[0], 0.0),
             )
             sol_blk = _solve_planar_stack(solved_stack, fixed_voltages=v_blk)
             for pid, q_p in zip(stack.plate_ids, q_blk):
