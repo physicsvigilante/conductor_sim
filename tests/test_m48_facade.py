@@ -671,3 +671,57 @@ def test_m48_sol_v1_reproducers(tmp_path: Path):
     assert find_capabilities("break") == []
     assert find_capabilities("breakdown")[0]["family_id"] == "capacitive_network"
     assert find_capabilities("capacitors")[0]["family_id"] == "capacitive_network"
+
+    # Sol v2 P2 #1: every advertised supported_observables entry exists on its real solution/API
+    from conductor_sim.dipole_motion import DipoleMotionResult
+    from conductor_sim.grounded_plane import GroundedPlaneSolution
+    from conductor_sim.motion_1d import Motion1DResult
+    from conductor_sim.motion_2d import Motion2DResult
+    from conductor_sim.parallel_plates import ParallelPlateSolution
+    from conductor_sim.prescribed_motion import TestChargeMotionResult
+
+    dipole_obs_keys = {"interaction_energy_j", "net_force_n", "torque_n_m"}
+    family_classes = {
+        "spherical_conductor": (cs.SphericalConductorSolution,),
+        "spherical_stack": (cs.SphericalStackSolution,),
+        "planar_stack": (cs.PlanarStackSolution,),
+        "capacitive_network": (cs.CapacitiveNetworkSolution,),
+        "grounded_plane": (GroundedPlaneSolution,),
+        "parallel_plates": (ParallelPlateSolution,),
+        "prescribed_field": (cs.PrescribedField,),
+        "particle_motion_and_gravity": (Motion1DResult, Motion2DResult, TestChargeMotionResult),
+        "rigid_dipole": (DipoleMotionResult,),
+    }
+    for fam in describe_capabilities()["families"]:
+        fid = fam["family_id"]
+        clss = family_classes[fid]
+        for obs in fam["supported_observables"]:
+            exists = (
+                any(hasattr(c, obs) for c in clss)
+                or hasattr(cs, obs)
+                or (fid == "rigid_dipole" and obs in dipole_obs_keys)
+            )
+            assert exists, f"advertised observable {obs!r} not found on {fid}"
+
+    # Sol v2 P2 #2: every Python block in CLI guide, README.md, and docs/llm_authoring_guide.md executes cleanly
+    import os
+    import re
+
+    repo_root = Path(__file__).resolve().parents[1]
+    sources_to_run = [
+        ("llm_authoring_guide()", llm_authoring_guide()),
+        ("README.md", (repo_root / "README.md").read_text(encoding="utf-8")),
+        ("docs/llm_authoring_guide.md", (repo_root / "docs" / "llm_authoring_guide.md").read_text(encoding="utf-8")),
+    ]
+    for label, text in sources_to_run:
+        blocks = re.findall(r"```python\n(.*?)```", text, re.S)
+        assert blocks, f"expected runnable Python block in {label}"
+        for idx, blk in enumerate(blocks, 1):
+            run_dir = tmp_path / f"doc_{idx}_{abs(hash(label))}"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            prev = os.getcwd()
+            os.chdir(run_dir)
+            try:
+                exec(compile(blk, f"{label}#block{idx}", "exec"), {})
+            finally:
+                os.chdir(prev)

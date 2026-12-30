@@ -104,9 +104,9 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "transition_entrypoints": [],
         "supported_observables": [
             "potential_v", "net_charge_c", "outer_surface_charge_c", "inner_surface_charge_c",
-            "region_at", "potential_at", "field_at", "outer_surface_density_at",
-            "cavity_surface_density_at", "background_induced_dipole_c_m", "outer_wall_force_n",
-            "force_energy",
+            "region_at", "potential_at", "electric_field_at", "outer_surface_charge_density_at",
+            "outer_wall_electric_field_at", "outer_wall_pressure_at",
+            "background_induced_dipole_c_m", "outer_wall_force_n", "force_energy",
         ],
         "report_supported": True,
         "hard_limits": [
@@ -138,7 +138,8 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "transition_entrypoints": ["switch_conductor_stack", "quasistatic_stack_transition"],
         "supported_observables": [
             "conductor_results", "capacitance_matrix_f", "dielectric_interfaces", "field_energy_j",
-            "region_at", "potential_at", "field_at", "switch_conductor_stack", "quasistatic_stack_transition",
+            "region_at", "potential_at", "electric_field_at",
+            "switch_conductor_stack", "quasistatic_stack_transition",
         ],
         "report_supported": True,
         "hard_limits": [
@@ -169,7 +170,8 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "transition_entrypoints": ["switch_conductor_stack", "quasistatic_stack_transition"],
         "supported_observables": [
             "plate_results", "gap_displacements_c_per_m2", "gap_fields_v_per_m", "gap_layer_fields",
-            "dielectric_interfaces", "capacitance_matrix_f", "field_energy_j", "potential_at", "field_at",
+            "dielectric_interfaces", "capacitance_matrix_f", "field_energy_j",
+            "potential_at", "electric_field_at",
             "switch_conductor_stack", "quasistatic_stack_transition",
         ],
         "report_supported": True,
@@ -222,7 +224,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "problem_types": ["ElectrostaticProblem"],
         "solve_entrypoints": ["GroundedPlaneBackend", "solve_model"],
         "transition_entrypoints": [],
-        "supported_observables": ["potential_at", "field_at", "surface_density_at", "force_energy"],
+        "supported_observables": ["potential_at", "electric_field_at", "surface_charge_density_at", "force_energy"],
         "report_supported": False,
         "hard_limits": [
             "Grounded plane only (nonzero FixedPotential on a single infinite plane is refused).",
@@ -238,7 +240,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "problem_types": ["ElectrostaticProblem"],
         "solve_entrypoints": ["ParallelPlateBackend", "solve_model"],
         "transition_entrypoints": [],
-        "supported_observables": ["potential_at", "field_at", "surface_density_at", "force_energy"],
+        "supported_observables": ["potential_at", "electric_field_at", "surface_charge_density_at", "force_energy"],
         "report_supported": False,
         "hard_limits": [
             "Admitted local V/E/sigma values are certified within 1% and sign-correct; uncertified lateral samples raise OutsideDomain.",
@@ -365,8 +367,16 @@ Use strict SI units (m, C, V, F, N, J, s, kg). Never superpose separately solved
 
 ## 2. Standard 3-Step Workflow
 ```python
-from conductor_sim import solve_model, summarize_result, export_html_report
+from conductor_sim import (
+    CapacitiveNetworkProblem, CapacitorBranch, VoltageSource,
+    solve_model, summarize_result, export_html_report,
+)
 
+problem = CapacitiveNetworkProblem(
+    capacitors=(CapacitorBranch("C1", "in", "gnd", 2e-6, breakdown_voltage_v=100.0),),
+    sources=(VoltageSource("V", "in", "gnd", 50.0),),
+    ground_nodes=("gnd",),
+)
 sol = solve_model(problem)              # exact/certified solver; refuses unsupported regimes explicitly
 summary = summarize_result(sol)         # JSON-safe observables + conservation/breakdown invariants
 export_html_report(sol, "report.html")  # offline HTML report (Canvas/HTML for spheres; JS-off HTML+SVG for planar/networks)
