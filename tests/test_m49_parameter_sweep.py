@@ -309,13 +309,25 @@ def test_m49_sol_v2_reproducers():
     assert len(res_tanh_subulp.unresolved_sign_changes) == 1
     assert res_tanh_subulp.unresolved_sign_changes[0].bracket == (1.0, 1.0 + u1)
 
-    # A genuinely binary64-resolved steep tanh crossing (10-ULP width) IS certified as a root.
+    # A genuinely binary64-resolved steep tanh crossing (residual <= root_rtol) IS in roots;
+    # a 10-ULP tanh (5% residual) stays unresolved at default root_rtol=1e-6 and promotes at root_rtol=0.1.
     res_tanh_resolved = sweep_parameter(
-        lambda x: tanh(0.1 * ((x - 1.5) / u1 - 0.5)), (1.0, 2.0), num_samples=3, target=0.0
+        lambda x: tanh(1e-7 * ((x - 1.5) / u1 - 0.5)), (1.0, 2.0), num_samples=3, target=0.0
     )
     assert len(res_tanh_resolved.roots) == 1
     assert res_tanh_resolved.unresolved_sign_changes == ()
     assert res_tanh_resolved.roots[0].bracket == (1.5, 1.5 + u1)
+
+    res_tanh_10ulp_default = sweep_parameter(
+        lambda x: tanh(0.1 * ((x - 1.5) / u1 - 0.5)), (1.0, 2.0), num_samples=3, target=0.0
+    )
+    assert res_tanh_10ulp_default.roots == ()
+    assert len(res_tanh_10ulp_default.unresolved_sign_changes) == 1
+    res_tanh_10ulp_relaxed = sweep_parameter(
+        lambda x: tanh(0.1 * ((x - 1.5) / u1 - 0.5)), (1.0, 2.0), num_samples=3, target=0.0, root_rtol=0.1
+    )
+    assert len(res_tanh_10ulp_relaxed.roots) == 1
+    assert res_tanh_10ulp_relaxed.unresolved_sign_changes == ()
 
     # P2 #3: returned root bracket never spans a known refusal
     hole_p = 0.19098300562505255
@@ -444,11 +456,19 @@ def test_m49_sol_v4_reproducers():
     assert res_sloped_disc.roots == ()
     assert len(res_sloped_disc.unresolved_sign_changes) == 1
 
-    # P2 #2: denser grid preserves resolved linear crossing using contiguous segment neighbors
+    # P2 #2: denser grid behaves identically on tiny-domain linear crossing using segment neighbors
     u1 = ulp(1.0)
     lin_fn = lambda x: (x - 1.0) / u1 - 1.5
     for ns in (3, 5):
-        res_lin = sweep_parameter(lin_fn, (1.0, 1.0 + 4.0 * u1), num_samples=ns, target=0.0, find_extrema=False)
+        # At default root_rtol=1e-6, residuals are 0.5 (20% of segment scale 2.5) -> consistently unresolved
+        res_lin_strict = sweep_parameter(lin_fn, (1.0, 1.0 + 4.0 * u1), num_samples=ns, target=0.0, find_extrema=False)
+        assert res_lin_strict.roots == ()
+        assert len(res_lin_strict.unresolved_sign_changes) == 1
+        assert res_lin_strict.unresolved_sign_changes[0].bracket == (1.0 + u1, 1.0 + 2.0 * u1)
+        # With explicit root_rtol=0.5, both coarse and dense grids consistently promote the bracket
+        res_lin = sweep_parameter(
+            lin_fn, (1.0, 1.0 + 4.0 * u1), num_samples=ns, target=0.0, root_rtol=0.5, find_extrema=False
+        )
         assert len(res_lin.roots) == 1
         assert res_lin.roots[0].bracket == (1.0 + u1, 1.0 + 2.0 * u1)
         assert res_lin.unresolved_sign_changes == ()
@@ -466,3 +486,32 @@ def test_m49_sol_v4_reproducers():
     assert res_shrink.maximum.value == 0.0
     assert res_shrink.maximum.interior is True
     assert res_shrink.refused_count >= 1
+
+
+def test_m49_sol_v5_reproducers():
+    from math import ulp
+
+    # P2 #1: small-jump discontinuity on tiny 4-ULP domain has 24% relative residual -> unresolved
+    u1 = ulp(1.0)
+
+    def _small_jump(x: float) -> float:
+        t = (x - 1.0) / u1 - 1.5
+        return t + (-0.125 if t < 0 else 0.125)
+
+    res_sj = sweep_parameter(_small_jump, (1.0, 1.0 + 4.0 * u1), num_samples=5, target=0.0, find_extrema=False)
+    assert res_sj.roots == ()
+    assert len(res_sj.unresolved_sign_changes) == 1
+    assert res_sj.unresolved_sign_changes[0].bracket == (1.0 + u1, 1.0 + 2.0 * u1)
+
+    # P2 #2: smooth quadratic x^2 - 2 = 0 (binary64 rounding produces 2x secant ratio) IS promoted to roots
+    for ns in (3, 5, 65):
+        res_sqrt2 = sweep_parameter(lambda x: x * x - 2.0, (1.0, 2.0), num_samples=ns, target=0.0, find_extrema=False)
+        assert len(res_sqrt2.roots) == 1
+        assert res_sqrt2.unresolved_sign_changes == ()
+        assert isclose(res_sqrt2.roots[0].parameter, sqrt(2.0), rel_tol=1e-15)
+
+    # Validation for root_rtol
+    with pytest.raises(ValueError):
+        sweep_parameter(lambda x: x, (0.0, 1.0), root_rtol=-0.1)
+    with pytest.raises(ValueError):
+        sweep_parameter(lambda x: x, (0.0, 1.0), root_rtol=1.5)

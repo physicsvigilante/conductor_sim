@@ -48,10 +48,15 @@ class ParameterSweepSample:
 
 @dataclass(frozen=True, slots=True)
 class ParameterRoot:
-    """One certified crossing ``f(parameter) == target`` inside an admitted segment.
+    """One refined crossing ``f(parameter) == target`` inside an admitted segment.
 
     Either an exact hit (``residual == 0.0``, point bracket ``(p, p)``) or a 1-ULP
-    adjacent binary64 sign-change bracket whose immediate neighbors certify local continuity.
+    adjacent binary64 sign-change bracket whose endpoint residuals both satisfy
+    ``max(|f(lo)-target|, |f(hi)-target|) <= root_rtol * segment_scale`` and whose
+    adjacent 1-ULP secants within the segment agree in sign with ``|s_mid| <= 2.5 * |s_neighbor|``.
+    Note: black-box float64 sampling cannot distinguish a sub-ULP discontinuity whose jump
+    is smaller than ``root_rtol * segment_scale`` and within 2.5x of the local slope from a
+    smooth crossing.
     """
 
     parameter: float
@@ -62,10 +67,11 @@ class ParameterRoot:
 
 @dataclass(frozen=True, slots=True)
 class ParameterSignChange:
-    """One 1-ULP sign change across ``target`` not certified as a resolved continuous root.
+    """One 1-ULP sign change across ``target`` not meeting the root convergence/secant criteria.
 
     Occurs at step discontinuities (e.g., field jumps across surface charge), unguarded
-    poles, or transitions steeper than IEEE-754 binary64 resolution.
+    poles, sub-ULP transitions, or tiny-domain brackets where residuals remain above
+    ``root_rtol * segment_scale``.
     """
 
     bracket: tuple[float, float]
@@ -176,15 +182,18 @@ def _refine_root(
     seg_lo: float,
     seg_hi: float,
     seg_values: dict[float, float],
+    seg_scale: Fraction,
+    root_rtol_f: Fraction,
     target_f: Fraction,
     discovered_refusals: list[ParameterSweepSample],
 ) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
     """Refine a bracketed sign change via bisection.
 
-    Returns ``(ParameterRoot, None)`` for an exact hit or a binary64-resolved C1-consistent
-    crossing, ``(None, ParameterSignChange)`` for a 1-ULP unresolved sign change (jump,
-    sloped discontinuity, unguarded pole, or sub-ULP transition), and ``(None, None)`` if an
-    interior refusal aborts the bracket.
+    Returns ``(ParameterRoot, None)`` for an exact hit or a 1-ULP sign-change bracket
+    satisfying both residual convergence (``max(rlo, rhi) <= root_rtol * seg_scale``) and
+    two-sided 1-ULP secant consistency (``2 * |s_mid| <= 5 * |s_neighbor|``),
+    ``(None, ParameterSignChange)`` for any other 1-ULP sign change, and ``(None, None)``
+    if an interior refusal aborts the bracket.
     """
     lo, hi = a, b
     ylo, yhi = ya, yb
@@ -221,6 +230,7 @@ def _refine_root(
     rlo = abs(Fraction(ylo) - target_f)
     rhi = abs(Fraction(yhi) - target_f)
     min_final = min(rlo, rhi)
+    max_final = max(rlo, rhi)
     max_orig = max(ra0, rb0)
     # 1. Reject poles (residual diverges beyond coarse bracket endpoints).
     if min_final > max_orig:
@@ -230,11 +240,17 @@ def _refine_root(
             "divergent sign change (pole-like residual growth)",
         )
 
-    # 2. Two-sided 1-ULP secant-slope continuity check within the contiguous admitted
-    # segment [seg_lo, seg_hi]. Across a resolved smooth crossing, the secant slope across
-    # [lo, hi] matches the sign of the adjacent 1-ULP secants and does not jump by more than
-    # 1.5x above either neighbor; flat/sloped jumps and sub-ULP transitions fail and are
-    # reported honestly in unresolved_sign_changes rather than promoted to certified roots.
+    # 2. Explicit residual-convergence requirement relative to the contiguous segment scale.
+    if max_final > root_rtol_f * seg_scale:
+        return None, ParameterSignChange(
+            (lo, hi),
+            (ylo, yhi),
+            "unresolved 1-ULP sign change (endpoint residual exceeds root_rtol * segment_scale)",
+        )
+
+    # 3. Two-sided 1-ULP secant-slope consistency within the contiguous admitted segment
+    # [seg_lo, seg_hi]. Allows up to 2.5x ratio to accommodate binary64 quantization (up to
+    # 2x on smooth roots such as x^2 - 2 = 0) while rejecting step jumps and slope jumps > 2.5x.
     s_mid = (Fraction(yhi) - Fraction(ylo)) / (Fraction(hi) - Fraction(lo))
     s_left: Fraction | None = None
     lo_prev = nextafter(lo, float("-inf"))
@@ -267,7 +283,7 @@ def _refine_root(
             s_right = (Fraction(y_right) - Fraction(yhi)) / (Fraction(hi_next) - Fraction(hi))
 
     def _slope_consistent(s_neighbor: Fraction) -> bool:
-        return (s_neighbor * s_mid > 0) and (2 * abs(s_mid) <= 3 * abs(s_neighbor))
+        return (s_neighbor * s_mid > 0) and (2 * abs(s_mid) <= 5 * abs(s_neighbor))
 
     if s_left is not None and s_right is not None:
         certified = _slope_consistent(s_left) and _slope_consistent(s_right)
@@ -281,7 +297,7 @@ def _refine_root(
         return None, ParameterSignChange(
             (lo, hi),
             (ylo, yhi),
-            "unresolved 1-ULP sign change (step discontinuity or sub-ULP transition)",
+            "unresolved 1-ULP sign change (secant-slope discontinuity or sub-ULP transition)",
         )
 
     if rlo <= rhi:
@@ -410,6 +426,7 @@ def sweep_parameter(
     *,
     num_samples: int = 65,
     target: float | None = None,
+    root_rtol: float = 1e-6,
     find_extrema: bool = True,
     parameter_name: str = "x",
     parameter_unit: str = "",
@@ -427,6 +444,10 @@ def sweep_parameter(
         raise ValueError("bounds must satisfy lo < hi")
     if isinstance(num_samples, bool) or not isinstance(num_samples, int) or not 3 <= num_samples <= 4097:
         raise ValueError("num_samples must be an integer between 3 and 4097")
+    root_rtol_val = _finite_real(root_rtol, "root_rtol")
+    if not 0.0 <= root_rtol_val <= 1.0:
+        raise ValueError("root_rtol must satisfy 0.0 <= root_rtol <= 1.0")
+    root_rtol_f = Fraction(root_rtol_val)
     target_f: Fraction | None = None
     target_val: float | None = None
     if target is not None:
@@ -483,6 +504,7 @@ def sweep_parameter(
             seg_lo = seg[0].parameter
             seg_hi = seg[-1].parameter
             seg_values = {s.parameter: s.value for s in seg if s.value is not None}
+            seg_scale = max((abs(Fraction(v) - target_f) for v in seg_values.values()), default=Fraction(0))
             for idx, s in enumerate(seg):
                 assert s.value is not None
                 if _sign_exact(s.value, target_f) == 0:
@@ -504,6 +526,8 @@ def sweep_parameter(
                             seg_lo,
                             seg_hi,
                             seg_values,
+                            seg_scale,
+                            root_rtol_f,
                             target_f,
                             discovered_refusals,
                         )
@@ -881,7 +905,7 @@ def render_parameter_sweep_html(
         )
         cards.append(
             f"<div><strong>Target:</strong> {_fmt_num(result.target)} "
-            f"({len(result.roots)} certified root(s){unres_note})</div>"
+            f"({len(result.roots)} root(s){unres_note})</div>"
         )
 
     roots_html = ""
@@ -892,7 +916,7 @@ def render_parameter_sweep_html(
             for r in result.roots
         )
         roots_html = (
-            "<h2>Certified Roots / Crossings</h2>"
+            "<h2>Refined Roots / Crossings</h2>"
             f"<table><thead><tr><th>{escape(result.parameter_name + p_unit_sfx)}</th>"
             f"<th>{escape(result.observable_name + o_unit_sfx)}</th><th>Residual</th></tr></thead>"
             f"<tbody>{r_rows}</tbody></table>"

@@ -341,7 +341,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "report_supported": True,
         "hard_limits": [
             "1D scalar parameter sweeps only; never bridges roots, extrema, or plotted polylines across refused or singular points.",
-            "Hidden singularities inside a refinement bracket abort that root cleanly; unresolved 1-ULP sign changes (step discontinuities, unguarded poles, or sub-ULP transitions) are reported in unresolved_sign_changes rather than promoted to certified roots.",
+            "Hidden singularities inside a refinement bracket abort that root cleanly; non-exact 1-ULP sign changes are promoted to roots only when both bracket residuals meet root_rtol * segment_scale and adjacent 1-ULP secants agree within 2.5x, with all other 1-ULP sign changes reported in unresolved_sign_changes.",
         ],
         "supersedes_legacy": [],
     },
@@ -1179,9 +1179,8 @@ def _summarize_parameter_sweep(result: ParameterSweepResult) -> dict[str, Any]:
         )
     if result.unresolved_sign_changes:
         limits.append(
-            f"{len(result.unresolved_sign_changes)} sign change(s) remained unresolved at binary64 "
-            "precision (step discontinuity, unguarded pole, or sub-ULP transition) and were not "
-            "promoted to certified roots."
+            f"{len(result.unresolved_sign_changes)} 1-ULP sign change(s) did not satisfy the "
+            "root residual/secant convergence criteria and were reported in unresolved_sign_changes."
         )
     obs = {
         "parameter_name": result.parameter_name,
