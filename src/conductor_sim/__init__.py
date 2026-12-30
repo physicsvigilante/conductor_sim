@@ -283,6 +283,28 @@ from .composable_visuals import (
     sample_spherical_stack_sweep,
     write_planar_stack_html,
 )
+from .capacitive_network import (
+    CapacitiveNetworkProblem,
+    CapacitiveNetworkSolution,
+    CapacitorBranch,
+    CapacitorBranchResult,
+    CoupledStackBlock,
+    IdealSwitch,
+    NetworkQuasistaticResult,
+    NetworkSwitchResult,
+    VoltageSource,
+    VoltageSourceResult,
+    equivalent_capacitance_f,
+    max_safe_terminal_voltage_v,
+    quasistatic_network_transition,
+    solve_capacitive_network,
+    switch_capacitive_network,
+)
+from .capacitive_network_viewer import (
+    render_capacitive_network_html,
+    sample_capacitive_network_view,
+    write_capacitive_network_html,
+)
 
 __all__ += [
     "DielectricInterfaceCharge", "DielectricLayer", "DielectricLayerField",
@@ -294,4 +316,10 @@ __all__ += [
     "ConductingGravityEquilibrium", "find_1d_equilibria",
     "sample_spherical_conductor_sweep", "sample_spherical_stack_sweep",
     "sample_planar_stack_view", "render_planar_stack_html", "write_planar_stack_html",
+    "CapacitorBranch", "CoupledStackBlock", "VoltageSource", "IdealSwitch",
+    "CapacitiveNetworkProblem", "CapacitorBranchResult", "VoltageSourceResult",
+    "CapacitiveNetworkSolution", "NetworkSwitchResult", "NetworkQuasistaticResult",
+    "solve_capacitive_network", "equivalent_capacitance_f", "max_safe_terminal_voltage_v",
+    "switch_capacitive_network", "quasistatic_network_transition",
+    "sample_capacitive_network_view", "render_capacitive_network_html", "write_capacitive_network_html",
 ]

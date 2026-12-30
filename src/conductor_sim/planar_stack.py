@@ -162,7 +162,10 @@ class PlanarStackSolution:
 
 
 def _solve_planar_stack(
-    problem: PlanarStackProblem, initial_charges: tuple[Fraction, ...] | None = None,
+    problem: PlanarStackProblem,
+    initial_charges: tuple[Fraction, ...] | None = None,
+    *,
+    fixed_voltages: tuple[Fraction, ...] | None = None,
 ) -> PlanarStackSolution:
     positions = tuple(map(Fraction, problem.plate_positions_m))
     area = Fraction(problem.area_m2)
@@ -182,8 +185,12 @@ def _solve_planar_stack(
         )
 
     coupling = _Coupling(tuple(_Gap(elastance) for elastance in gap_elastances))
-    state = _solve_coupling(coupling, problem.plate_ids, problem.groups,
-                            reference=problem.voltage_reference, initial_charges=initial_charges)
+    if fixed_voltages is not None:
+        left_f, right_f = coupling.face_charges(fixed_voltages)
+        state = _State(coupling, fixed_voltages, left_f, right_f, tuple(a + b for a, b in zip(left_f, right_f)))
+    else:
+        state = _solve_coupling(coupling, problem.plate_ids, problem.groups,
+                                reference=problem.voltage_reference, initial_charges=initial_charges)
     results = tuple(PlanarPlateResult(name, _representable(v, "plate potential"),
                                       _representable(q, "plate charge"),
                                       _representable(a, "left-face charge"),
