@@ -1,0 +1,712 @@
+"""M50 verification suite: coaxial cylindrical stacks, radial dielectrics, breakdown, and composition."""
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from math import e, isclose, log, nextafter, pi
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+import conductor_sim
+from conductor_sim import (
+    EPSILON_0,
+    CapacitiveNetworkProblem,
+    CapacitorBranch,
+    ConcentricConductor,
+    ConductorGroup,
+    CoupledStackBlock,
+    CylindricalStackProblem,
+    CylindricalStackSolution,
+    CylindricalVoltageReference,
+    DielectricLayer,
+    FixedNetCharge,
+    FixedPotential,
+    Floating,
+    Grounded,
+    IdealSwitch,
+    PlanarVoltageReference,
+    SingularField,
+    UnsupportedProblem,
+    VoltageSource,
+    describe_capabilities,
+    equivalent_capacitance_f,
+    export_html_report,
+    find_capabilities,
+    max_safe_coaxial_voltage_v,
+    max_safe_terminal_voltage_v,
+    quasistatic_network_transition,
+    quasistatic_stack_transition,
+    render_capacitive_network_html,
+    render_cylindrical_stack_html,
+    render_html_report,
+    sample_capacitive_network_view,
+    sample_cylindrical_stack_view,
+    solve_cylindrical_stack,
+    solve_model,
+    summarize_result,
+    sweep_parameter,
+    switch_capacitive_network,
+    switch_conductor_stack,
+    write_cylindrical_stack_html,
+)
+
+
+def _basic_coax(
+    a: float = 0.01,
+    b: float = 0.04,
+    c: float = 0.045,
+    length: float = 2.0,
+    v_inner: float = 100.0,
+    **kwargs,
+) -> CylindricalStackProblem:
+    return CylindricalStackProblem(
+        conductors=(
+            ConcentricConductor("core", 0.0, a),
+            ConcentricConductor("shield", b, c),
+        ),
+        length_m=length,
+        groups=(
+            ConductorGroup(("core",), FixedPotential(v_inner)),
+            ConductorGroup(("shield",), Grounded()),
+        ),
+        **kwargs,
+    )
+
+
+class TestBasicCoaxialPhysics:
+    def test_exact_capacitance_fields_potential_energy_and_sign_reversal(self):
+        a, b, c, L, V0 = 0.01, 0.04, 0.045, 2.0, 120.0
+        prob = _basic_coax(a, b, c, L, V0)
+        sol = solve_cylindrical_stack(prob)
+
+        c_exact = 2.0 * pi * EPSILON_0 * L / log(b / a)
+        q_exact = c_exact * V0
+        u_exact = 0.5 * c_exact * V0 * V0
+
+        assert isclose(sol.capacitance_matrix_f[0][0], c_exact, rel_tol=1e-14)
+        assert isclose(sol.capacitance_matrix_f[0][1], -c_exact, rel_tol=1e-14)
+        assert isclose(sol.capacitance_per_length_matrix_f_per_m[0][0], c_exact / L, rel_tol=1e-14)
+
+        core = sol.conductor_result("core")
+        shield = sol.conductor_result("shield")
+        assert core.potential_v == V0
+        assert shield.potential_v == 0.0
+        assert isclose(core.net_charge_c, q_exact, rel_tol=1e-14)
+        assert isclose(shield.net_charge_c, -q_exact, rel_tol=1e-14)
+        assert core.inner_face_charge_c == 0.0
+        assert core.inner_sigma_c_per_m2 is None
+        assert isclose(core.outer_sigma_c_per_m2, q_exact / (2.0 * pi * a * L), rel_tol=1e-14)
+        assert isclose(shield.inner_sigma_c_per_m2, -q_exact / (2.0 * pi * b * L), rel_tol=1e-14)
+        assert shield.outer_face_charge_c == 0.0
+        assert shield.outer_sigma_c_per_m2 == 0.0
+        assert isclose(sol.field_energy_j, u_exact, rel_tol=1e-14)
+        assert isclose(sol.field_energy_per_length_j_per_m, u_exact / L, rel_tol=1e-14)
+
+        # Verify V(r), E_r(r), D_r(r), and E_r = -dV/dr across interior, gap, metal, exterior
+        assert sol.potential_at(0.0) == V0
+        assert sol.electric_field_at(0.0) == 0.0
+        assert sol.potential_at(0.5 * a) == V0
+        assert sol.electric_field_at(0.5 * a) == 0.0
+        assert sol.potential_at(a) == V0
+        assert sol.potential_at(b) == 0.0
+        assert sol.potential_at(0.5 * (b + c)) == 0.0
+        assert sol.electric_field_at(0.5 * (b + c)) == 0.0
+        assert sol.potential_at(0.20) == 0.0
+        assert sol.electric_field_at(0.20) == 0.0
+        assert sol.displacement_at(0.20) == 0.0
+
+        for r in (0.015, 0.02, 0.035):
+            v_ana = V0 * log(b / r) / log(b / a)
+            e_ana = q_exact / (2.0 * pi * EPSILON_0 * L * r)
+            d_ana = q_exact / (2.0 * pi * L * r)
+            assert isclose(sol.potential_at(r), v_ana, rel_tol=1e-14)
+            assert isclose(sol.electric_field_at(r), e_ana, rel_tol=1e-14)
+            assert isclose(sol.displacement_at(r), d_ana, rel_tol=1e-14)
+            # Independent centered finite-difference check of E_r = -dV/dr
+            dr = 1e-7
+            e_fd = -(sol.potential_at(r + dr) - sol.potential_at(r - dr)) / (2.0 * dr)
+            assert isclose(sol.electric_field_at(r), e_fd, rel_tol=1e-9)
+
+        # Sign reversal exposes any wrong sign convention
+        sol_neg = solve_cylindrical_stack(_basic_coax(a, b, c, L, -V0))
+        assert isclose(sol_neg.conductor_result("core").net_charge_c, -core.net_charge_c, rel_tol=1e-14)
+        assert isclose(sol_neg.electric_field_at(0.02), -sol.electric_field_at(0.02), rel_tol=1e-14)
+        assert isclose(sol_neg.field_energy_j, sol.field_energy_j, rel_tol=1e-14)
+
+    def test_charge_only_stack_with_cylindrical_voltage_reference_and_decimal_neutrality(self):
+        prob = CylindricalStackProblem(
+            conductors=(
+                ConcentricConductor("inner", 0.0, 0.01),
+                ConcentricConductor("mid", 0.02, 0.025),
+                ConcentricConductor("outer", 0.05, 0.055),
+            ),
+            length_m=1.0,
+            groups=(
+                ConductorGroup(("inner",), FixedNetCharge(1e-9)),
+                ConductorGroup(("mid",), FixedNetCharge(2e-9)),
+                ConductorGroup(("outer",), FixedNetCharge(-3e-9)),
+            ),
+            voltage_reference=CylindricalVoltageReference("outer", 5.0),
+        )
+        sol = solve_cylindrical_stack(prob)
+        assert sol.conductor_result("outer").potential_v == 5.0
+        # Gap 0 carries 1 nC; gap 1 carries 3 nC
+        assert isclose(sol.gap_enclosed_charges_c[0], 1e-9, rel_tol=1e-14)
+        assert isclose(sol.gap_enclosed_charges_c[1], 3e-9, rel_tol=1e-14)
+        dv1 = 3e-9 * log(0.05 / 0.025) / (2.0 * pi * EPSILON_0)
+        dv0 = 1e-9 * log(0.02 / 0.01) / (2.0 * pi * EPSILON_0)
+        assert isclose(sol.conductor_result("mid").potential_v, 5.0 + dv1, rel_tol=1e-14)
+        assert isclose(sol.conductor_result("inner").potential_v, 5.0 + dv1 + dv0, rel_tol=1e-14)
+
+
+class TestLayeredDielectricsAndBoundCharges:
+    def test_two_layer_radial_dielectric_bound_charges_and_gauss_law(self):
+        a, rm, b, L, V0 = 0.01, 0.02, 0.04, 1.5, 200.0
+        k1, k2 = 4.0, 2.0
+        prob = _basic_coax(
+            a, b, 0.045, L, V0,
+            gap_layers=((DielectricLayer(rm - a, k1), DielectricLayer(b - rm, k2)),),
+        )
+        sol = solve_cylindrical_stack(prob)
+
+        s_exact = (log(rm / a) / k1 + log(b / rm) / k2) / (2.0 * pi * EPSILON_0 * L)
+        q_exact = V0 / s_exact
+        assert isclose(sol.conductor_result("core").net_charge_c, q_exact, rel_tol=1e-14)
+
+        # Continuous D_r and V(r), jumping E_r across r = rm
+        d_if = q_exact / (2.0 * pi * L * rm)
+        assert isclose(sol.displacement_at(rm), d_if, rel_tol=1e-14)
+        v_if_exact = q_exact * log(b / rm) / (2.0 * pi * EPSILON_0 * k2 * L)
+        assert isclose(sol.potential_at(rm), v_if_exact, rel_tol=1e-14)
+        with pytest.raises(SingularField):
+            sol.electric_field_at(rm)
+
+        # Left and right one-sided fields at r = rm
+        eps_r = 1e-9
+        assert isclose(sol.electric_field_at(rm - eps_r), d_if / (EPSILON_0 * k1), rel_tol=1e-6)
+        assert isclose(sol.electric_field_at(rm + eps_r), d_if / (EPSILON_0 * k2), rel_tol=1e-6)
+
+        # Bound charge ledger: 3 interfaces, total bound charge == 0, non-canceling sigma_b
+        assert len(sol.dielectric_interfaces) == 3
+        i0, i1, i2 = sol.dielectric_interfaces
+        assert isclose(i0.total_bound_charge_c, -(1.0 - 1.0 / k1) * q_exact, rel_tol=1e-14)
+        assert isclose(i1.total_bound_charge_c, (1.0 / k2 - 1.0 / k1) * q_exact, rel_tol=1e-14)
+        assert isclose(i2.total_bound_charge_c, (1.0 - 1.0 / k2) * q_exact, rel_tol=1e-14)
+        assert abs(sum(di.total_bound_charge_c for di in sol.dielectric_interfaces)) <= 1e-15 * abs(q_exact)
+        assert not isclose(abs(i0.sigma_bound_c_per_m2), abs(i2.sigma_bound_c_per_m2), rel_tol=1e-3)
+
+        # Independent Gauss check in layer 2: E(r) = (Q_free + Q_b0 + Q_b1) / (2*pi*eps0*L*r)
+        r_test = 0.03
+        q_tot_enc = q_exact + i0.total_bound_charge_c + i1.total_bound_charge_c
+        assert isclose(sol.electric_field_at(r_test), q_tot_enc / (2.0 * pi * EPSILON_0 * L * r_test), rel_tol=1e-14)
+
+    def test_equal_kappa_interface_has_continuous_field(self):
+        prob = _basic_coax(
+            0.01, 0.04, 0.045, 1.0, 100.0,
+            gap_layers=((DielectricLayer(0.015, 3.0), DielectricLayer(0.015, 3.0)),),
+        )
+        sol = solve_cylindrical_stack(prob)
+        e_mid = sol.electric_field_at(0.025)
+        assert isclose(e_mid, sol.electric_field_at(0.025 - 1e-9), rel_tol=1e-6)
+
+
+class TestBreakdownAndOptimalRadiusSweep:
+    def test_single_layer_breakdown_exact_rounding_down(self):
+        a, b, e_bd = 0.01, 0.03, 5.0e6
+        prob = _basic_coax(a, b, 0.035, 1.0, 1.0, breakdown_field_v_per_m=e_bd)
+        v_safe = max_safe_coaxial_voltage_v(prob, "core", "shield")
+        v_ana = e_bd * a * log(b / a)
+        assert isclose(v_safe, v_ana, rel_tol=1e-14)
+
+        sol_safe = solve_cylindrical_stack(_basic_coax(a, b, 0.035, 1.0, v_safe, breakdown_field_v_per_m=e_bd))
+        assert sol_safe.breakdown_violations == ()
+        assert sol_safe.gap_layer_fields[0].exceeds_breakdown is False
+        assert sol_safe.gap_layer_fields[0].breakdown_margin_v_per_m >= 0.0
+
+        v_over = nextafter(v_safe, float("inf"))
+        sol_over = solve_cylindrical_stack(_basic_coax(a, b, 0.035, 1.0, v_over, breakdown_field_v_per_m=e_bd))
+        assert sol_over.breakdown_violations == ("gap0:layer0",)
+        assert sol_over.gap_layer_fields[0].exceeds_breakdown is True
+        assert sol_over.gap_layer_fields[0].breakdown_margin_v_per_m < 0.0
+
+    def test_two_layer_outer_breaks_down_first(self):
+        # Inner layer: a=0.01, k1=6, E_bd1=20 MV/m -> k1*a*E_bd1 = 1.2e6
+        # Outer layer: rm=0.02, k2=2, E_bd2=10 MV/m -> k2*rm*E_bd2 = 0.4e6 (limiting!)
+        a, rm, b = 0.01, 0.02, 0.04
+        k1, k2 = 6.0, 2.0
+        ebd1, ebd2 = 20.0e6, 10.0e6
+        prob = _basic_coax(
+            a, b, 0.045, 1.0, 1.0,
+            gap_layers=((DielectricLayer(rm - a, k1), DielectricLayer(b - rm, k2)),),
+            layer_breakdown_fields_v_per_m=((ebd1, ebd2),),
+        )
+        v_safe = max_safe_coaxial_voltage_v(prob, "core", "shield")
+        v_ana = ebd2 * k2 * rm * (log(rm / a) / k1 + log(b / rm) / k2)
+        assert isclose(v_safe, v_ana, rel_tol=1e-14)
+
+        sol_over = solve_cylindrical_stack(
+            replace(
+                prob,
+                groups=(
+                    ConductorGroup(("core",), FixedPotential(v_safe * 1.001)),
+                    ConductorGroup(("shield",), Grounded()),
+                ),
+            )
+        )
+        assert sol_over.breakdown_violations == ("gap0:layer1",)
+
+    def test_olympiad_optimal_inner_radius_b_over_e_via_sweep_parameter(self):
+        b = 0.10
+        e_bd = 3.0e6
+
+        def v_bd(a_m: float) -> float:
+            p = _basic_coax(a_m, b, b + 0.005, 1.0, 1.0, breakdown_field_v_per_m=e_bd)
+            return max_safe_coaxial_voltage_v(p, "core", "shield")
+
+        sweep = sweep_parameter(
+            v_bd, (0.005, 0.095), num_samples=37,
+            parameter_name="a", parameter_unit="m",
+            observable_name="V_bd", observable_unit="V",
+        )
+        assert sweep.maximum is not None
+        assert sweep.maximum.interior is True
+        assert isclose(sweep.maximum.parameter, b / e, rel_tol=1e-8)
+        assert isclose(sweep.maximum.value, e_bd * b / e, rel_tol=1e-12)
+
+
+class TestSwitchingQuasistaticAndAxialLineCharge:
+    def test_three_shell_switching_thomson_heat_and_ground_transfer(self):
+        conds = (
+            ConcentricConductor("A", 0.0, 0.01),
+            ConcentricConductor("B", 0.02, 0.025),
+            ConcentricConductor("C", 0.05, 0.055),
+        )
+        # Charge B to 100 V with A and C grounded
+        init = CylindricalStackProblem(
+            conds, 1.0,
+            (
+                ConductorGroup(("A", "C"), Grounded()),
+                ConductorGroup(("B",), FixedPotential(100.0)),
+            ),
+        )
+        before = solve_cylindrical_stack(init)
+        # Disconnect B (floating), wire B to A while C stays grounded -> redistributes charge on A+B!
+        sw = switch_conductor_stack(
+            before,
+            (
+                ConductorGroup(("A", "B"), Floating()),
+                ConductorGroup(("C",), Grounded()),
+            ),
+        )
+        # C0 (between A and B) is shorted out -> its stored energy is dissipated as heat!
+        u_gap0 = 0.5 * before.capacitance_matrix_f[0][0] * 100.0**2
+        assert sw.supply_work_j == 0.0
+        assert sw.energy_residual_j > 0.0
+        assert isclose(sw.energy_residual_j, u_gap0, rel_tol=1e-13)
+        # Floating A+B conserves Q_A + Q_B
+        q_ab_before = before.conductor_result("A").net_charge_c + before.conductor_result("B").net_charge_c
+        q_ab_after = sw.after.conductor_result("A").net_charge_c + sw.after.conductor_result("B").net_charge_c
+        assert isclose(q_ab_after, q_ab_before, rel_tol=1e-14)
+
+    def test_quasistatic_dielectric_extraction_fixed_v_and_fixed_q(self):
+        k = 4.0
+        a, b, L, V0 = 0.01, 0.03, 1.0, 100.0
+        p_filled = _basic_coax(a, b, 0.035, L, V0, gap_layers=((DielectricLayer(b - a, k),),))
+        p_empty = _basic_coax(a, b, 0.035, L, V0, gap_layers=((DielectricLayer(b - a, 1.0),),))
+        s_filled = solve_cylindrical_stack(p_filled)
+        tr_v = quasistatic_stack_transition(s_filled, p_empty)
+
+        c0 = 2.0 * pi * EPSILON_0 * L / log(b / a)
+        c_i, c_f = k * c0, c0
+        assert tr_v.energy_residual_j == 0.0
+        assert isclose(tr_v.delta_field_energy_j, 0.5 * (c_f - c_i) * V0**2, rel_tol=1e-14)
+        assert isclose(tr_v.supply_work_j, (c_f - c_i) * V0**2, rel_tol=1e-14)
+        assert isclose(tr_v.external_work_j, 0.5 * (c_i - c_f) * V0**2, rel_tol=1e-14)
+        assert tr_v.external_work_j > 0.0
+
+        # Self-transition must be identically zero work
+        tr_self = quasistatic_stack_transition(s_filled, s_filled.problem)
+        assert tr_self.external_work_j == 0.0
+        assert tr_self.delta_field_energy_j == 0.0
+        assert tr_self.energy_residual_j == 0.0
+
+        # Fixed-Q dielectric extraction
+        q0 = s_filled.conductor_result("core").net_charge_c
+        p_q_filled = CylindricalStackProblem(
+            p_filled.conductors, L,
+            (ConductorGroup(("core",), FixedNetCharge(q0)), ConductorGroup(("shield",), FixedNetCharge(-q0))),
+            voltage_reference=CylindricalVoltageReference("shield", 0.0),
+            gap_layers=((DielectricLayer(b - a, k),),),
+        )
+        p_q_empty = replace(p_q_filled, gap_layers=((DielectricLayer(b - a, 1.0),),))
+        tr_q = quasistatic_stack_transition(solve_cylindrical_stack(p_q_filled), p_q_empty)
+        assert tr_q.supply_work_j == 0.0
+        assert tr_q.energy_residual_j == 0.0
+        assert isclose(tr_q.external_work_j, 0.5 * q0**2 * (1.0 / c_f - 1.0 / c_i), rel_tol=1e-14)
+
+    def test_hollow_shell_with_axial_line_charge(self):
+        lam = 2e-9  # C/m
+        L = 3.0
+        prob = CylindricalStackProblem(
+            conductors=(
+                ConcentricConductor("inner", 0.02, 0.03),
+                ConcentricConductor("outer", 0.06, 0.07),
+            ),
+            length_m=L,
+            groups=(
+                ConductorGroup(("inner",), FixedNetCharge(0.0)),
+                ConductorGroup(("outer",), Grounded()),
+            ),
+            axial_line_charge_c_per_m=lam,
+        )
+        sol = solve_cylindrical_stack(prob)
+        assert sol.has_axial_line_charge is True
+        assert sol.field_energy_j is None
+        assert sol.field_energy_per_length_j_per_m is None
+
+        inner = sol.conductor_result("inner")
+        outer = sol.conductor_result("outer")
+        # Inner wall gets -lam*L; neutral inner shell pushes +lam*L to outer face; grounded outer gets -lam*L on inner face
+        assert isclose(inner.inner_face_charge_c, -lam * L, rel_tol=1e-14)
+        assert isclose(inner.outer_face_charge_c, lam * L, rel_tol=1e-14)
+        assert isclose(outer.inner_face_charge_c, -lam * L, rel_tol=1e-14)
+        assert outer.outer_face_charge_c == 0.0
+
+        # Cavity field and potential
+        r_cav = 0.01
+        assert isclose(sol.electric_field_at(r_cav), lam / (2.0 * pi * EPSILON_0 * r_cav), rel_tol=1e-14)
+        assert isclose(sol.displacement_at(r_cav), lam / (2.0 * pi * r_cav), rel_tol=1e-14)
+        v_inner = lam * log(0.06 / 0.03) / (2.0 * pi * EPSILON_0)
+        assert isclose(inner.potential_v, v_inner, rel_tol=1e-14)
+        assert isclose(sol.potential_at(r_cav), v_inner + lam * log(0.02 / r_cav) / (2.0 * pi * EPSILON_0), rel_tol=1e-14)
+
+        with pytest.raises(SingularField):
+            sol.potential_at(0.0)
+        with pytest.raises(SingularField):
+            sol.electric_field_at(0.0)
+        with pytest.raises(SingularField):
+            sol.displacement_at(0.0)
+
+        # Charge-only neutrality with axial line charge: Q_inner + Q_outer = -lam*L
+        prob_q = CylindricalStackProblem(
+            conductors=prob.conductors,
+            length_m=L,
+            groups=(
+                ConductorGroup(("inner",), FixedNetCharge(0.0)),
+                ConductorGroup(("outer",), FixedNetCharge(-lam * L)),
+            ),
+            voltage_reference=CylindricalVoltageReference("outer", 0.0),
+            axial_line_charge_c_per_m=lam,
+        )
+        sol_q = solve_cylindrical_stack(prob_q)
+        assert isclose(sol_q.conductor_result("inner").potential_v, v_inner, rel_tol=1e-14)
+
+
+class TestCapacitiveNetworkComposition:
+    def test_vertical_partially_filled_liquid_dielectric_axial_force(self):
+        # Sardana Ch2 #121 / Solved #12: coaxial capacitor of length L filled to height h with liquid kappa
+        a, b, L, k, V0 = 0.01, 0.02, 1.0, 5.0, 500.0
+        h1, h2 = 0.30, 0.45
+
+        def make_net(h: float) -> CapacitiveNetworkProblem:
+            conds = (ConcentricConductor("in", 0.0, a), ConcentricConductor("out", b, b + 0.005))
+            dummy_g = (ConductorGroup(("in",), Grounded()), ConductorGroup(("out",), Grounded()))
+            wet = CylindricalStackProblem(conds, h, dummy_g, gap_layers=((DielectricLayer(b - a, k),),))
+            dry = CylindricalStackProblem(conds, L - h, dummy_g, gap_layers=((DielectricLayer(b - a, 1.0),),))
+            return CapacitiveNetworkProblem(
+                blocks=(
+                    CoupledStackBlock("wet", wet, {"in": "hi", "out": "gnd"}),
+                    CoupledStackBlock("dry", dry, {"in": "hi", "out": "gnd"}),
+                ),
+                sources=(VoltageSource("V", "hi", "gnd", V0),),
+                ground_nodes=("gnd",),
+            )
+
+        net1 = make_net(h1)
+        net2 = make_net(h2)
+        c_unit = 2.0 * pi * EPSILON_0 / log(b / a)
+        # Equivalent capacitance (passive version)
+        passive1 = replace(net1, sources=(), ground_nodes=())
+        assert isclose(equivalent_capacitance_f(passive1, "hi", "gnd"), c_unit * (k * h1 + (L - h1)), rel_tol=1e-14)
+
+        sol1 = solve_model(net1)
+        tr = quasistatic_network_transition(sol1, net2)
+        assert tr.energy_residual_j == 0.0
+        # Electrostatic force pulling liquid upward: F_elec = +0.5 * V0^2 * dC/dh = 0.5 * V0^2 * c_unit * (k - 1)
+        f_elec_exact = 0.5 * V0**2 * c_unit * (k - 1.0)
+        assert isclose(tr.electrostatic_work_on_agent_j / (h2 - h1), f_elec_exact, rel_tol=1e-14)
+
+    def test_hybrid_lumped_and_coaxial_breakdown_switching_and_self_transition(self):
+        a, b = 0.01, 0.03
+        coax = _basic_coax(a, b, 0.035, 1.0, 0.0, breakdown_field_v_per_m=2.0e6)
+        c_coax = 2.0 * pi * EPSILON_0 / log(b / a)
+        c_lump = c_coax  # equal capacitance -> 50/50 voltage divider!
+
+        # Passive hybrid series network: coax (breakdown ~21972 V) in series with C1 (breakdown 30000 V)
+        passive = CapacitiveNetworkProblem(
+            capacitors=(CapacitorBranch("C1", "in", "mid", c_lump, breakdown_voltage_v=30000.0),),
+            blocks=(CoupledStackBlock("coax", coax, {"core": "mid", "shield": "gnd"}),),
+        )
+        c_eq = equivalent_capacitance_f(passive, "in", "gnd")
+        assert isclose(c_eq, 0.5 * c_coax, rel_tol=1e-14)
+
+        # Coax breaks down first at V_coax = E_bd * a * ln(b/a), so V_in_max = 2 * V_coax
+        v_safe = max_safe_terminal_voltage_v(passive, "in", "gnd")
+        assert isclose(v_safe, 2.0 * 2.0e6 * a * log(b / a), rel_tol=1e-14)
+
+        sol_safe = solve_model(
+            replace(passive, sources=(VoltageSource("V", "in", "gnd", v_safe),), ground_nodes=("gnd",))
+        )
+        assert sol_safe.breakdown_violations == ()
+
+        # Embedded cylindrical stack self-transition must have exact zero work (even at non-exact float V!)
+        blk_sol = sol_safe.stack_results["coax"]
+        assert isinstance(blk_sol, CylindricalStackSolution)
+        tr_self = quasistatic_stack_transition(blk_sol, blk_sol.problem)
+        assert tr_self.external_work_j == 0.0
+        assert tr_self.delta_field_energy_j == 0.0
+        assert tr_self.energy_residual_j == 0.0
+
+        # Exceeding v_safe triggers coaxial breakdown surfaced in CapacitiveNetworkSolution.breakdown_violations
+        sol_over = solve_model(
+            replace(passive, sources=(VoltageSource("V", "in", "gnd", v_safe * 1.001),), ground_nodes=("gnd",))
+        )
+        assert sol_over.breakdown_violations == ("coax:gap0:layer0",)
+
+        # Switching: charge coax to 100 V, then close switch to uncharged C1 -> half energy dissipated!
+        net_open = CapacitiveNetworkProblem(
+            capacitors=(CapacitorBranch("C1", "n1", "gnd", c_lump),),
+            blocks=(CoupledStackBlock("coax", coax, {"core": "n2", "shield": "gnd"}),),
+            sources=(VoltageSource("V", "n2", "gnd", 100.0),),
+            switches=(IdealSwitch("S1", "n1", "n2", closed=False),),
+            ground_nodes=("gnd",),
+        )
+        s0 = solve_model(net_open)
+        sw = switch_capacitive_network(s0, sources=(), switches=(IdealSwitch("S1", "n1", "n2", closed=True),))
+        u0 = 0.5 * c_coax * 100.0**2
+        assert isclose(sw.energy_dissipated_j, 0.5 * u0, rel_tol=1e-13)
+        assert isclose(sw.after.node_potentials_v["n1"], 50.0, rel_tol=1e-13)
+
+        # Capacitive network viewer recognizes embedded cylindrical_stack kind
+        rec = sample_capacitive_network_view(sw)
+        assert rec["states"][0]["blocks"][0]["kind"] == "cylindrical_stack"
+        html = render_capacitive_network_html(rec)
+        assert "cylindrical_stack" in html
+
+    def test_embedded_coaxial_nonexact_binary64_potentials_lossless_self_transition(self):
+        # Mirror M47 Sol boundary probe: potentials 2^54+1 and 2^54+2 round in binary64,
+        # yet embedded self-transition returns exact 0.0 J and standalone re-solve refuses cleanly.
+        coax = _basic_coax(0.01, 0.02, 0.025, 1.0, 0.0)
+        base_v = float(2**54)
+        net = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("coax", coax, {"core": "a", "shield": "b"}),),
+            sources=(
+                VoltageSource("V_base", "ref", "gnd", base_v),
+                VoltageSource("V_a", "a", "ref", 1.0),
+                VoltageSource("V_b", "b", "ref", 2.0),
+            ),
+            ground_nodes=("gnd",),
+        )
+        sol = solve_model(net)
+        blk = sol.stack_results["coax"]
+        assert isinstance(blk, CylindricalStackSolution)
+        assert blk.field_energy_j > 0.0
+        tr = quasistatic_stack_transition(blk, blk.problem)
+        assert tr.external_work_j == 0.0
+        assert tr.delta_field_energy_j == 0.0
+        assert tr.energy_residual_j == 0.0
+        with pytest.raises(UnsupportedProblem):
+            solve_cylindrical_stack(blk.problem)
+
+
+class TestPrecisionAndRefusals:
+    def test_one_ulp_gap_large_radius_and_scale_invariance(self):
+        # 1-ULP gap at r = 1.0 m: zero cancellation!
+        r0 = 1.0
+        r1 = nextafter(r0, float("inf"))
+        p_ulp = _basic_coax(r0, r1, r1 + 0.1, 1.0, 1.0)
+        s_ulp = solve_cylindrical_stack(p_ulp)
+        # ln(1 + eps) = eps * (1 - eps/2 + ...)
+        eps = r1 - r0
+        c_ana = 2.0 * pi * EPSILON_0 / (eps * (1.0 - 0.5 * eps))
+        assert isclose(s_ulp.capacitance_matrix_f[0][0], c_ana, rel_tol=1e-13)
+
+        # Large radius thin gap: r_in = 1e6, r_out = 1e6 + 1e-6 (compare against actual binary64 gap)
+        r_big_in = 1e6
+        r_big_out = 1e6 + 1e-6
+        p_big = _basic_coax(r_big_in, r_big_out, r_big_in + 1.0, 1.0, 10.0)
+        s_big = solve_cylindrical_stack(p_big)
+        rel_gap = (r_big_out - r_big_in) / r_big_in
+        c_big = 2.0 * pi * EPSILON_0 / (rel_gap * (1.0 - 0.5 * rel_gap))
+        assert isclose(s_big.capacitance_matrix_f[0][0], c_big, rel_tol=1e-13)
+
+        # Scale invariance: C/L depends only on b/a across 100 orders of magnitude
+        s_tiny = solve_cylindrical_stack(_basic_coax(1e-100, 2e-100, 3e-100, 1.0, 1.0))
+        s_unit = solve_cylindrical_stack(_basic_coax(1.0, 2.0, 3.0, 1.0, 1.0))
+        assert isclose(s_tiny.capacitance_matrix_f[0][0], s_unit.capacitance_matrix_f[0][0], rel_tol=1e-14)
+
+    def test_explicit_refusals_and_domain_guards(self):
+        # Nonzero exterior displacement
+        with pytest.raises(UnsupportedProblem):
+            _basic_coax(d_outer_c_per_m2=1e-9)
+        # Single conductor
+        with pytest.raises(UnsupportedProblem):
+            CylindricalStackProblem(
+                (ConcentricConductor("only", 0.0, 0.01),), 1.0, (ConductorGroup(("only",), Grounded()),)
+            )
+        # Touching/overlapping radii
+        with pytest.raises(UnsupportedProblem):
+            CylindricalStackProblem(
+                (ConcentricConductor("a", 0.0, 0.02), ConcentricConductor("b", 0.02, 0.03)),
+                1.0,
+                (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+            )
+        # Axial line charge on solid core
+        with pytest.raises(UnsupportedProblem):
+            _basic_coax(axial_line_charge_c_per_m=1e-9)
+        # Both uniform and per-layer breakdown fields
+        with pytest.raises(UnsupportedProblem):
+            _basic_coax(breakdown_field_v_per_m=1e6, layer_breakdown_fields_v_per_m=((1e6,),))
+        # Wrong per-layer breakdown shape
+        with pytest.raises(UnsupportedProblem):
+            _basic_coax(layer_breakdown_fields_v_per_m=((1e6, 2e6),))
+        # Wrong voltage reference type
+        with pytest.raises(UnsupportedProblem):
+            _basic_coax(voltage_reference=PlanarVoltageReference("core", 0.0))
+        # Unneutral charge-only stack
+        with pytest.raises(UnsupportedProblem):
+            solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    (ConcentricConductor("a", 0.0, 0.01), ConcentricConductor("b", 0.02, 0.03)),
+                    1.0,
+                    (ConductorGroup(("a",), FixedNetCharge(1e-9)), ConductorGroup(("b",), FixedNetCharge(0.0))),
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+        # CoupledStackBlock with infinity_node or axial line charge
+        with pytest.raises(UnsupportedProblem):
+            CoupledStackBlock("c", _basic_coax(), {"core": "n1", "shield": "n2"}, infinity_node="gnd")
+        hollow_line = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.01, 0.02), ConcentricConductor("b", 0.04, 0.05)),
+            1.0,
+            (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+            axial_line_charge_c_per_m=1e-9,
+        )
+        with pytest.raises(UnsupportedProblem):
+            CoupledStackBlock("c", hollow_line, {"a": "n1", "b": "n2"})
+        sol_line = solve_cylindrical_stack(hollow_line)
+        with pytest.raises(UnsupportedProblem):
+            switch_conductor_stack(sol_line, hollow_line.groups)
+        with pytest.raises(UnsupportedProblem):
+            quasistatic_stack_transition(sol_line, hollow_line)
+        with pytest.raises(UnsupportedProblem):
+            max_safe_coaxial_voltage_v(hollow_line, "a", "b")
+
+        # Negative radius and conductor-wall SingularField
+        sol = solve_cylindrical_stack(_basic_coax())
+        with pytest.raises(ValueError):
+            sol.potential_at(-0.01)
+        with pytest.raises(SingularField):
+            sol.electric_field_at(0.01)
+        with pytest.raises(SingularField):
+            sol.displacement_at(0.04)
+
+
+class TestVisualsFacadeAndExample:
+    def test_html_report_escaping_json_roundtrip_and_pathlike(self, tmp_path: Path):
+        prob = CylindricalStackProblem(
+            conductors=(
+                ConcentricConductor('core"</script>', 0.0, 0.01),
+                ConcentricConductor("shield&<1>", 0.04, 0.045),
+            ),
+            length_m=1.0,
+            groups=(
+                ConductorGroup(('core"</script>',), FixedPotential(100.0)),
+                ConductorGroup(("shield&<1>",), Grounded()),
+            ),
+            gap_layers=((DielectricLayer(0.01, 4.0), DielectricLayer(0.02, 2.0)),),
+            layer_breakdown_fields_v_per_m=((15.0e6, 10.0e6),),
+        )
+        sol = solve_model(prob)
+        rec = sample_cylindrical_stack_view(sol, samples_per_layer=11)
+        assert rec["schema"] == "conductor_sim.cylindrical_stack_view.v1"
+        html = render_cylindrical_stack_html(rec, title='Coax </script><img src=x>')
+        assert "</script><img" not in html
+        assert "<svg" in html
+
+        # Extract embedded JSON and confirm strict round-trip
+        m = re.search(r'<script id="cylindrical-stack-data" type="application/json">(.*?)</script>', html, re.S)
+        assert m is not None
+        parsed = json.loads(m.group(1))
+        assert parsed["schema"] == "conductor_sim.cylindrical_stack_view.v1"
+        assert parsed["states"][0]["conductors"][0]["conductor_id"] == 'core"</script>'
+
+        # Custom os.PathLike writer
+        class _CustomPath(os.PathLike):
+            def __init__(self, target: Path) -> None:
+                self._target = target
+
+            def __fspath__(self) -> str:
+                return str(self._target)
+
+        out_path = tmp_path / "coax_custom.html"
+        written = write_cylindrical_stack_html(rec, _CustomPath(out_path), title='Coax </script><img src=x>')
+        assert written == out_path
+        assert out_path.read_text(encoding="utf-8") == html
+
+        # Thin-gap large-radius coaxial stack must display distinct full-precision radii in tables
+        thin_prob = _basic_coax(1.0, 1.0 + 1e-6, 1.0 + 2e-6, 1.0, 10.0)
+        thin_html = render_cylindrical_stack_html(sample_cylindrical_stack_view(thin_prob))
+        assert f"<td>{1.0 + 1e-6!r}</td>" in thin_html
+
+        # Unified facade report for solution and transition
+        out_facade = export_html_report(sol, tmp_path / "facade_coax.html")
+        assert "<svg" in out_facade.read_text(encoding="utf-8")
+        tr = quasistatic_stack_transition(sol, sol.problem)
+        html_tr = render_html_report(tr)
+        assert "Quasi-Static Transition Ledger" in html_tr
+        with pytest.raises(UnsupportedProblem):
+            render_html_report(sol, resolution=21)
+
+    def test_facade_catalog_summary_and_observable_audit(self):
+        caps = describe_capabilities()
+        matches = find_capabilities("coaxial dielectric breakdown")
+        assert matches and matches[0]["family_id"] == "cylindrical_stack"
+
+        entry = next(f for f in caps["families"] if f["family_id"] == "cylindrical_stack")
+        for obs_name in entry["supported_observables"]:
+            assert hasattr(CylindricalStackSolution, obs_name) or hasattr(conductor_sim, obs_name), (
+                f"advertised observable {obs_name!r} missing from CylindricalStackSolution / conductor_sim"
+            )
+
+        sol = solve_model(_basic_coax(breakdown_field_v_per_m=1.0e3))
+        summary = summarize_result(sol)
+        assert summary["family"] == "cylindrical_stack"
+        assert summary["invariants"]["all_within_breakdown_limits"] is False
+        assert summary["invariants"]["breakdown_violations"] == ["gap0:layer0"]
+        json.dumps(summary, allow_nan=False)
+
+        tr_summary = summarize_result(quasistatic_stack_transition(sol, sol.problem))
+        assert tr_summary["family"] == "cylindrical_stack"
+        assert tr_summary["invariants"]["reversible_exact_zero_residual"] is True
+
+    def test_example_script_runs_cleanly(self, tmp_path: Path):
+        repo_root = Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(repo_root / "src")
+        proc = subprocess.run(
+            [sys.executable, str(repo_root / "examples" / "coaxial_cylindrical_stack.py"), "--out", str(tmp_path)],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert (tmp_path / "coaxial_cable_report.html").is_file()
+        assert (tmp_path / "coaxial_optimal_radius_sweep.html").is_file()
+        assert "Optimal inner radius" in proc.stdout

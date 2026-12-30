@@ -264,12 +264,21 @@ __all__ += [
 ]
 
 from .dielectric_layers import DielectricInterfaceCharge, DielectricLayer, DielectricLayerField
-from .stack_coupling import ConductorGroup, Floating, PlanarVoltageReference
+from .stack_coupling import ConductorGroup, CylindricalVoltageReference, Floating, PlanarVoltageReference
 from .spherical_stack import (
     ConcentricConductor, SphericalStackProblem, SphericalStackRegion,
     SphericalStackSolution, StackPointCharge, solve_spherical_stack,
 )
 from .planar_stack import PlanarPlateResult, PlanarStackProblem, PlanarStackSolution, solve_planar_stack
+from .cylindrical_stack import (
+    CylindricalConductorResult,
+    CylindricalLayerField,
+    CylindricalStackProblem,
+    CylindricalStackRegion,
+    CylindricalStackSolution,
+    max_safe_coaxial_voltage_v,
+    solve_cylindrical_stack,
+)
 from .stack_switching import (
     QuasistaticTransitionResult, StackSwitchResult, TerminalTransfer,
     quasistatic_stack_transition, switch_conductor_stack,
@@ -277,10 +286,13 @@ from .stack_switching import (
 
 from .conductor_gravity import ConductingGravityEquilibrium, find_1d_equilibria
 from .composable_visuals import (
+    render_cylindrical_stack_html,
     render_planar_stack_html,
+    sample_cylindrical_stack_view,
     sample_planar_stack_view,
     sample_spherical_conductor_sweep,
     sample_spherical_stack_sweep,
+    write_cylindrical_stack_html,
     write_planar_stack_html,
 )
 from .capacitive_network import (
@@ -331,14 +343,19 @@ from .facade import (
 
 __all__ += [
     "DielectricInterfaceCharge", "DielectricLayer", "DielectricLayerField",
-    "ConductorGroup", "Floating", "PlanarVoltageReference", "ConcentricConductor", "StackPointCharge",
+    "ConductorGroup", "Floating", "PlanarVoltageReference", "CylindricalVoltageReference",
+    "ConcentricConductor", "StackPointCharge",
     "SphericalStackProblem", "SphericalStackRegion", "SphericalStackSolution", "solve_spherical_stack",
     "PlanarPlateResult", "PlanarStackProblem", "PlanarStackSolution", "solve_planar_stack",
+    "CylindricalConductorResult", "CylindricalLayerField", "CylindricalStackRegion",
+    "CylindricalStackProblem", "CylindricalStackSolution",
+    "solve_cylindrical_stack", "max_safe_coaxial_voltage_v",
     "QuasistaticTransitionResult", "StackSwitchResult", "TerminalTransfer",
     "quasistatic_stack_transition", "switch_conductor_stack",
     "ConductingGravityEquilibrium", "find_1d_equilibria",
     "sample_spherical_conductor_sweep", "sample_spherical_stack_sweep",
     "sample_planar_stack_view", "render_planar_stack_html", "write_planar_stack_html",
+    "sample_cylindrical_stack_view", "render_cylindrical_stack_html", "write_cylindrical_stack_html",
     "CapacitorBranch", "CoupledStackBlock", "VoltageSource", "IdealSwitch",
     "CapacitiveNetworkProblem", "CapacitorBranchResult", "VoltageSourceResult",
     "CapacitiveNetworkSolution", "NetworkSwitchResult", "NetworkQuasistaticResult",

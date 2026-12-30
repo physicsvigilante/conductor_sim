@@ -37,12 +37,19 @@ from .capacitive_network_viewer import (
     sample_capacitive_network_view,
 )
 from .composable_visuals import (
+    render_cylindrical_stack_html,
     render_planar_stack_html,
+    sample_cylindrical_stack_view,
     sample_planar_stack_view,
     sample_spherical_conductor_sweep,
     sample_spherical_stack_sweep,
 )
 from .conductor_gravity import ConductingGravityEquilibrium
+from .cylindrical_stack import (
+    CylindricalStackProblem,
+    CylindricalStackSolution,
+    solve_cylindrical_stack,
+)
 from .dipole_motion import DipoleMotionResult, DipoleMotionSpec, integrate_dipole_motion
 from .dipoles import DipoleModel, observe_dipole
 from .external_isolated import ExternalIsolatedSphereBackend, ExternalIsolatedSphereSolution
@@ -190,7 +197,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "when_to_use": (
             "Arbitrary lumped capacitor circuits (bridges, cubes, ladders), floating or grounded ideal batteries, "
             "ideal switches, dielectric breakdown limits, multi-stage switching heat, reversible transitions, and "
-            "live coupling to physical PlanarStackProblem / SphericalStackProblem blocks (M47)."
+            "live coupling to physical PlanarStackProblem / SphericalStackProblem / CylindricalStackProblem blocks (M47/M50)."
         ),
         "keywords": [
             "capacitor", "circuit", "network", "battery", "floating battery", "switch", "wheatstone",
@@ -215,6 +222,39 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
             "Refuses contradictory or redundant zero-resistance voltage-source loops.",
             "Refuses unreferenced floating subnetworks and active point charges inside CoupledStackBlock.",
             "Switch transfer across a closed-switch/ground loop is reported as None (physically indeterminate).",
+        ],
+        "supersedes_legacy": [],
+    },
+    {
+        "family_id": "cylindrical_stack",
+        "title": "Coaxial cylindrical multi-conductor stack with radial dielectrics, breakdown checks, and switching",
+        "when_to_use": (
+            "2-N concentric coaxial cylindrical conductors of ideal axial length L (solid core or hollow/thick/thin "
+            "shells) with arbitrary wiring, fixed potentials/charges, concentric radial dielectric layers, "
+            "inner-wall breakdown checks, optional axial line charge, switching heat, and reversible work (M50)."
+        ),
+        "keywords": [
+            "coaxial", "cylinder", "cylindrical", "cylindrical capacitor", "coaxial cable", "radial dielectric",
+            "dielectric breakdown", "breakdown", "bound charge", "axial line charge", "line charge",
+            "switch", "quasistatic", "capacitance per length", "stack",
+        ],
+        "problem_types": ["CylindricalStackProblem"],
+        "solve_entrypoints": ["solve_cylindrical_stack", "max_safe_coaxial_voltage_v", "solve_model"],
+        "transition_entrypoints": ["switch_conductor_stack", "quasistatic_stack_transition"],
+        "supported_observables": [
+            "conductor_results", "gap_enclosed_charges_c", "gap_linear_charge_densities_c_per_m",
+            "gap_layer_fields", "dielectric_interfaces", "breakdown_violations",
+            "capacitance_matrix_f", "capacitance_per_length_matrix_f_per_m",
+            "field_energy_j", "field_energy_per_length_j_per_m",
+            "region_at", "potential_at", "electric_field_at", "displacement_at",
+            "switch_conductor_stack", "quasistatic_stack_transition", "max_safe_coaxial_voltage_v",
+        ],
+        "report_supported": True,
+        "hard_limits": [
+            "Fringe-free axisymmetric coaxial idealization of length length_m; requires d_outer_c_per_m2 == 0.",
+            "Concentric radial dielectric layers only (axial partial-fill problems compose via parallel CoupledStackBlock entries in CapacitiveNetworkProblem).",
+            "Charge-only stacks require balanced total charge and an explicit CylindricalVoltageReference.",
+            "Active axial_line_charge_c_per_m requires a hollow innermost shell, leaves field_energy_j as None, and is refused in switching, quasistatic transitions, and CoupledStackBlock.",
         ],
         "supersedes_legacy": [],
     },
@@ -349,8 +389,8 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
 
 _EXPLICITLY_UNSUPPORTED: tuple[str, ...] = (
     "Finite-resistance RC / RL / RLC continuous time-domain transients.",
-    "Two or more non-concentric interacting responding conducting spheres or sphere-plus-plane image series.",
-    "Cylindrical / coaxial conducting stacks and infinite line-charge boundary-value solvers.",
+    "Two or more non-concentric interacting responding conducting spheres, non-coaxial cylinders, or sphere-plus-plane image series.",
+    "Off-axis infinite line charges inside or outside cylindrical conductors.",
     "Parallel side-by-side or partially inserted planar dielectric slabs with edge fringing.",
     "Constrained mechanical linkages (strings/pendulums, springs, pulleys, inclines, movable capacitor plates).",
     "N-body mutual moving-charge Coulomb dynamics and arbitrary irregular 3D conductor geometries.",
@@ -380,16 +420,18 @@ Use strict SI units (m, C, V, F, N, J, s, kg). Never superpose separately solved
    SphericalStackProblem -> solve_model(p), switch_conductor_stack(...), quasistatic_stack_transition(...)
 3. Parallel plates (2-N) + wires + series dielectrics + switching:
    PlanarStackProblem -> solve_model(p), switch_conductor_stack(...), quasistatic_stack_transition(...)
-4. Capacitor circuits + floating/grounded batteries + switches + breakdown + coupled M42b/M43 stacks:
+4. Coaxial cylindrical shells (2-N) + radial dielectrics + breakdown + axial line charge + switching:
+   CylindricalStackProblem -> solve_model(p), max_safe_coaxial_voltage_v(...), switch_conductor_stack(...), quasistatic_stack_transition(...)
+5. Capacitor circuits + floating/grounded batteries + switches + breakdown + coupled planar/spherical/cylindrical stacks:
    CapacitiveNetworkProblem -> solve_model(p), equivalent_capacitance_f(...), max_safe_terminal_voltage_v(...),
    switch_capacitive_network(...), quasistatic_network_transition(...)
-5. Grounded infinite plane or 2 facing parallel plates with slab point charges:
+6. Grounded infinite plane or 2 facing parallel plates with slab point charges:
    ElectrostaticProblem -> solve_model(p)  [GroundedPlaneBackend / ParallelPlateBackend]
-6. Fixed nonresponding sources (point, uniform, sphere, shell, 3D ring, disk-axis, rod):
+7. Fixed nonresponding sources (point, uniform, sphere, shell, 3D ring, disk-axis, rod):
    PrescribedField((...)) -> .potential_at(r), .electric_field_at(r)
-7. 1D/2D single-particle dynamics & gravity-coupled 1D equilibria:
+8. 1D/2D single-particle dynamics & gravity-coupled 1D equilibria:
    Motion1DSpec / Motion2DSpec / TestChargeMotionSpec -> solve_model(spec); find_1d_equilibria(...)
-8. Finite rigid electric dipole in prescribed static fields:
+9. Finite rigid electric dipole in prescribed static fields:
    DipoleModel / DipoleMotionSpec -> solve_model(spec)
 
 ## 2. Standard 3-Step Workflow
@@ -415,9 +457,9 @@ export_html_report(sol, "report.html")  # offline HTML report (Canvas/HTML for s
 - Always check `breakdown_violations`, `termination == "duration"`, and `summary["limits"]`.
 
 ## 4. Refuse Honestly (Do Not Approximate Around These)
-- Finite-resistance RC/RLC transients, 2+ non-concentric responding spheres, cylindrical/coaxial stacks,
-  parallel/partial dielectric slabs, strings/springs/pulleys/movable plates, N-body moving charges,
-  irregular 3D conductors, and local V/E inside a charged concentric spherical annulus.
+- Finite-resistance RC/RLC transients, 2+ non-concentric responding spheres, non-coaxial cylinders,
+  off-axis line charges, parallel/partial planar dielectric slabs with fringing, strings/springs/pulleys/movable plates,
+  N-body moving charges, irregular 3D conductors, and local V/E inside a charged concentric spherical annulus.
 """
 
 _ELECTROSTATIC_ANALYTICAL_BACKENDS = (
@@ -572,6 +614,8 @@ def solve_model(problem: Any) -> Any:
         return solve_spherical_stack(problem)
     if cls is PlanarStackProblem:
         return solve_planar_stack(problem)
+    if cls is CylindricalStackProblem:
+        return solve_cylindrical_stack(problem)
     if cls is CapacitiveNetworkProblem:
         return solve_capacitive_network(problem)
     if cls is Motion1DSpec:
@@ -589,8 +633,8 @@ def solve_model(problem: Any) -> Any:
     raise UnsupportedProblem(
         f"solve_model does not support {cls.__name__!r}; expected one of "
         "SphericalConductorProblem, SphericalStackProblem, PlanarStackProblem, "
-        "CapacitiveNetworkProblem, ElectrostaticProblem, Motion1DSpec, Motion2DSpec, "
-        "TestChargeMotionSpec, DipoleModel, or DipoleMotionSpec"
+        "CylindricalStackProblem, CapacitiveNetworkProblem, ElectrostaticProblem, "
+        "Motion1DSpec, Motion2DSpec, TestChargeMotionSpec, DipoleModel, or DipoleMotionSpec"
     )
 
 
@@ -768,6 +812,54 @@ def _summarize_planar_stack(result: PlanarStackSolution) -> dict[str, Any]:
     return _base_summary("planar_stack", result, obs, invariants, limits)
 
 
+def _summarize_cylindrical_stack(result: CylindricalStackSolution) -> dict[str, Any]:
+    limits = ["Fringe-free axisymmetric coaxial cylindrical idealization with zero exterior displacement."]
+    energy = _safe_optional(lambda: result.field_energy_j, "field_energy_j", limits)
+    energy_per_l = _safe_optional(
+        lambda: result.field_energy_per_length_j_per_m, "field_energy_per_length_j_per_m", limits
+    )
+    if result.has_axial_line_charge:
+        limits.append("field_energy_j is None because an active axial line charge diverges logarithmically at r = 0.")
+    conductors = [
+        {
+            "conductor_id": r.conductor_id,
+            "potential_v": float(r.potential_v),
+            "net_charge_c": float(r.net_charge_c),
+            "linear_charge_density_c_per_m": float(r.linear_charge_density_c_per_m),
+            "inner_face_charge_c": float(r.inner_face_charge_c),
+            "outer_face_charge_c": float(r.outer_face_charge_c),
+            "inner_sigma_c_per_m2": None if r.inner_sigma_c_per_m2 is None else float(r.inner_sigma_c_per_m2),
+            "outer_sigma_c_per_m2": float(r.outer_sigma_c_per_m2),
+        }
+        for r in result.conductor_results
+    ]
+    total_q = _safe_fraction_float(
+        sum(result._state.charges, Fraction()),
+        "total_conductor_charge_c",
+        limits,
+    )
+    obs = {
+        "length_m": float(result.problem.length_m),
+        "conductors": conductors,
+        "gap_enclosed_charges_c": [float(q) for q in result.gap_enclosed_charges_c],
+        "gap_linear_charge_densities_c_per_m": [float(lam) for lam in result.gap_linear_charge_densities_c_per_m],
+        "gap_layer_max_fields_v_per_m": [float(lf.max_field_magnitude_v_per_m) for lf in result.gap_layer_fields],
+        "dielectric_interface_count": len(result.dielectric_interfaces),
+        "breakdown_violations": list(result.breakdown_violations),
+        "has_axial_line_charge": bool(result.has_axial_line_charge),
+        "field_energy_j": None if energy is None else float(energy),
+        "field_energy_per_length_j_per_m": None if energy_per_l is None else float(energy_per_l),
+    }
+    invariants = {
+        "conductor_count": len(conductors),
+        "total_conductor_charge_c": total_q,
+        "field_energy_defined": energy is not None,
+        "all_within_breakdown_limits": len(result.breakdown_violations) == 0,
+        "breakdown_violations": list(result.breakdown_violations),
+    }
+    return _base_summary("cylindrical_stack", result, obs, invariants, limits)
+
+
 def _summarize_capacitive_network(result: CapacitiveNetworkSolution) -> dict[str, Any]:
     limits: list[str] = ["Ideal lumped zero-resistance equilibrium (no RC time transient)."]
     indeterminate_switches = [k for k, v in result.switch_charge_transfers_c.items() if v is None]
@@ -850,8 +942,13 @@ def _summarize_capacitive_network(result: CapacitiveNetworkSolution) -> dict[str
 def _summarize_stack_transition(
     result: StackSwitchResult | QuasistaticTransitionResult,
 ) -> dict[str, Any]:
-    is_planar = type(result.after) is PlanarStackSolution
-    family = "planar_stack" if is_planar else "spherical_stack"
+    after_cls = type(result.after)
+    if after_cls is PlanarStackSolution:
+        family = "planar_stack"
+    elif after_cls is CylindricalStackSolution:
+        family = "cylindrical_stack"
+    else:
+        family = "spherical_stack"
     is_qs = type(result) is QuasistaticTransitionResult
     limits: list[str] = []
     if is_qs:
@@ -1240,6 +1337,8 @@ def summarize_result(result: Any) -> dict[str, Any]:
         return _summarize_spherical_stack(result)
     if cls is PlanarStackSolution:
         return _summarize_planar_stack(result)
+    if cls is CylindricalStackSolution:
+        return _summarize_cylindrical_stack(result)
     if cls is CapacitiveNetworkSolution:
         return _summarize_capacitive_network(result)
     if cls in (StackSwitchResult, QuasistaticTransitionResult):
@@ -1351,6 +1450,15 @@ def render_html_report(
         )
         return render_planar_stack_html(rec, title=title or "Planar Conductor Stack (1D)")
 
+    if cls is CylindricalStackSolution:
+        _reject_unused_slice_options("CylindricalStackSolution", plane, resolution, line_steps, profile_samples)
+        rec = (
+            sample_cylindrical_stack_view(result)
+            if samples_per_layer is None
+            else sample_cylindrical_stack_view(result, samples_per_layer=samples_per_layer)
+        )
+        return render_cylindrical_stack_html(rec, title=title or "Coaxial Cylindrical Conductor Stack")
+
     if cls in (StackSwitchResult, QuasistaticTransitionResult):
         if type(result.after) is PlanarStackSolution:
             _reject_unused_slice_options(cls.__name__, plane, resolution, line_steps, profile_samples)
@@ -1365,6 +1473,19 @@ def render_html_report(
                 else "Planar Stack Switch Transition"
             )
             return render_planar_stack_html(rec, title=title or default_title)
+        if type(result.after) is CylindricalStackSolution:
+            _reject_unused_slice_options(cls.__name__, plane, resolution, line_steps, profile_samples)
+            rec = (
+                sample_cylindrical_stack_view(result)
+                if samples_per_layer is None
+                else sample_cylindrical_stack_view(result, samples_per_layer=samples_per_layer)
+            )
+            default_title = (
+                "Coaxial Cylindrical Stack Quasi-Static Transition"
+                if cls is QuasistaticTransitionResult
+                else "Coaxial Cylindrical Stack Switch Transition"
+            )
+            return render_cylindrical_stack_html(rec, title=title or default_title)
         if type(result.after) is SphericalStackSolution:
             _reject_unused_planar_options(cls.__name__, samples_per_layer)
             kwargs = {}
@@ -1398,8 +1519,9 @@ def render_html_report(
     raise UnsupportedProblem(
         f"render_html_report does not support {cls.__name__!r}; supported types are "
         "SphericalConductorSolution, SphericalStackSolution, PlanarStackSolution, "
-        "StackSwitchResult, QuasistaticTransitionResult, CapacitiveNetworkSolution, "
-        "NetworkSwitchResult, NetworkQuasistaticResult, and ParameterSweepResult"
+        "CylindricalStackSolution, StackSwitchResult, QuasistaticTransitionResult, "
+        "CapacitiveNetworkSolution, NetworkSwitchResult, NetworkQuasistaticResult, "
+        "and ParameterSweepResult"
     )
 
 

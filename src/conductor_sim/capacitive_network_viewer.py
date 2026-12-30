@@ -22,6 +22,7 @@ from .capacitive_network import (
     NetworkSwitchResult,
     solve_capacitive_network,
 )
+from .cylindrical_stack import CylindricalStackSolution
 from .planar_stack import PlanarStackSolution
 from .solver import UnsupportedProblem
 
@@ -37,7 +38,12 @@ def _state_record(label: str, sol: CapacitiveNetworkSolution) -> dict:
     stacks = []
     for blk in prob.blocks:
         bsol = sol.stack_results[blk.block_id]
-        kind = "planar_stack" if isinstance(bsol, PlanarStackSolution) else "spherical_stack"
+        if isinstance(bsol, PlanarStackSolution):
+            kind = "planar_stack"
+        elif isinstance(bsol, CylindricalStackSolution):
+            kind = "cylindrical_stack"
+        else:
+            kind = "spherical_stack"
         stacks.append({
             "block_id": blk.block_id,
             "kind": kind,

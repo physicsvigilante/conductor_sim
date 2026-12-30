@@ -15,13 +15,25 @@ from math import isfinite, nextafter, ulp
 import sys
 from types import MappingProxyType
 
+from .cylindrical_stack import (
+    CylindricalStackProblem,
+    CylindricalStackSolution,
+    _solve_cylindrical_stack,
+)
 from .model import FixedNetCharge, FixedPotential, Grounded
 from .nested_shells import _solve_linear
 from .planar_stack import PlanarStackProblem, PlanarStackSolution, _solve_planar_stack
 from .solver import UnsupportedProblem
 from .spherical_conductor import _finite_si, _identity, _representable
 from .spherical_stack import SphericalStackProblem, SphericalStackSolution, _solve_spherical_stack
-from .stack_coupling import ConductorGroup, Floating, PlanarVoltageReference, _Coupling, _solve_coupling
+from .stack_coupling import (
+    ConductorGroup,
+    CylindricalVoltageReference,
+    Floating,
+    PlanarVoltageReference,
+    _Coupling,
+    _solve_coupling,
+)
 
 __all__ = [
     "CapacitorBranch",
@@ -87,17 +99,18 @@ class CapacitorBranch:
 
 @dataclass(frozen=True, slots=True)
 class CoupledStackBlock:
-    """Embed a source-free PlanarStackProblem or SphericalStackProblem into a capacitive network.
+    """Embed a source-free PlanarStackProblem, CylindricalStackProblem, or SphericalStackProblem.
 
     ``terminal_nodes`` maps every plate/conductor ID of ``stack`` to a network node name.
     The stack's own ``groups`` constraints are ignored when embedded; the network supplies
     all wires, switches, batteries, and ground references. For ``SphericalStackProblem``,
     supply ``infinity_node`` (typically ``"ground"``) representing the exterior zero-at-infinity
-    reference; for fringe-free ``PlanarStackProblem`` (zero exterior D), omit ``infinity_node``.
+    reference; for fringe-free ``PlanarStackProblem`` and ``CylindricalStackProblem`` (zero
+    exterior D), omit ``infinity_node``.
     """
 
     block_id: str
-    stack: PlanarStackProblem | SphericalStackProblem
+    stack: PlanarStackProblem | SphericalStackProblem | CylindricalStackProblem
     terminal_nodes: Mapping[str, str]
     _: KW_ONLY
     infinity_node: str | None = None
@@ -105,8 +118,10 @@ class CoupledStackBlock:
 
     def __post_init__(self) -> None:
         _identity(self.block_id, "coupled stack block ID")
-        if type(self.stack) not in (PlanarStackProblem, SphericalStackProblem):
-            raise UnsupportedProblem("CoupledStackBlock requires a PlanarStackProblem or SphericalStackProblem")
+        if type(self.stack) not in (PlanarStackProblem, SphericalStackProblem, CylindricalStackProblem):
+            raise UnsupportedProblem(
+                "CoupledStackBlock requires a PlanarStackProblem, SphericalStackProblem, or CylindricalStackProblem"
+            )
         if isinstance(self.stack, SphericalStackProblem):
             if self.stack.sources:
                 raise UnsupportedProblem(
@@ -117,6 +132,16 @@ class CoupledStackBlock:
                     "SphericalStackProblem in CoupledStackBlock requires an explicit infinity_node"
                 )
             _validate_node_name(self.infinity_node, "infinity_node")
+            expected_ids = self.stack.conductor_ids
+        elif isinstance(self.stack, CylindricalStackProblem):
+            if self.stack.axial_line_charge_c_per_m != 0.0:
+                raise UnsupportedProblem(
+                    "CoupledStackBlock requires a source-free CylindricalStackProblem without an axial line charge"
+                )
+            if self.infinity_node is not None:
+                raise UnsupportedProblem(
+                    "CylindricalStackProblem has zero exterior displacement and must not specify infinity_node"
+                )
             expected_ids = self.stack.conductor_ids
         else:
             if self.infinity_node is not None:
@@ -327,7 +352,7 @@ class CapacitiveNetworkSolution:
     node_potentials_v: Mapping[str, float]
     node_net_charges_c: Mapping[str, float]
     capacitor_results: tuple[CapacitorBranchResult, ...]
-    stack_results: Mapping[str, PlanarStackSolution | SphericalStackSolution]
+    stack_results: Mapping[str, PlanarStackSolution | SphericalStackSolution | CylindricalStackSolution]
     source_results: tuple[VoltageSourceResult, ...]
     switch_charge_transfers_c: Mapping[str, float | None]
     ground_pin_transfers_c: Mapping[str, float | None]
@@ -406,7 +431,7 @@ class NetworkQuasistaticResult:
 
 
 def _block_coupling(block: CoupledStackBlock) -> _Coupling:
-    """Extract exact rational _Coupling from a source-free PlanarStackProblem or SphericalStackProblem."""
+    """Extract exact rational _Coupling from a source-free planar, cylindrical, or spherical stack."""
     stack = block.stack
     if isinstance(stack, PlanarStackProblem):
         dummy = replace(
@@ -415,6 +440,13 @@ def _block_coupling(block: CoupledStackBlock) -> _Coupling:
             voltage_reference=None,
         )
         return _solve_planar_stack(dummy)._state.coupling
+    if isinstance(stack, CylindricalStackProblem):
+        dummy = replace(
+            stack,
+            groups=tuple(ConductorGroup((cid,), Grounded()) for cid in stack.conductor_ids),
+            voltage_reference=None,
+        )
+        return _solve_cylindrical_stack(dummy)._state.coupling
     dummy = replace(
         stack,
         groups=tuple(ConductorGroup((cid,), Grounded()) for cid in stack.conductor_ids),
@@ -429,6 +461,7 @@ def _block_initial_energy_and_charges(
 ) -> tuple[tuple[Fraction, ...], Fraction]:
     """Return exact initial conductor charges and initial stored electrostatic energy for a block."""
     stack = block.stack
+    is_zero_exterior = isinstance(stack, (PlanarStackProblem, CylindricalStackProblem))
     ids = stack.plate_ids if isinstance(stack, PlanarStackProblem) else stack.conductor_ids
 
     if override_charges is not None:
@@ -437,7 +470,7 @@ def _block_initial_energy_and_charges(
         return (_ZERO,) * len(ids), _ZERO
     else:
         q_exact = tuple(Fraction(block.initial_charges_c[cid]) for cid in ids)
-        if isinstance(stack, PlanarStackProblem):
+        if is_zero_exterior:
             total = sum(q_exact, _ZERO)
             if total != _ZERO:
                 dec = tuple(Fraction(str(block.initial_charges_c[cid])) for cid in ids)
@@ -451,8 +484,9 @@ def _block_initial_energy_and_charges(
                             q - total if j == idx_max else q for j, q in enumerate(q_exact)
                         )
                     else:
+                        kind = "planar" if isinstance(stack, PlanarStackProblem) else "cylindrical"
                         raise UnsupportedProblem(
-                            f"planar block {block.block_id!r} initial_charges_c must sum to zero"
+                            f"{kind} block {block.block_id!r} initial_charges_c must sum to zero"
                         )
 
     if all(q == _ZERO for q in q_exact):
@@ -462,6 +496,18 @@ def _block_initial_energy_and_charges(
         groups = tuple(ConductorGroup((cid,), FixedNetCharge(float(q))) for cid, q in zip(ids, q_exact))
         ref = PlanarVoltageReference(ids[0], 0.0)
         state = _solve_coupling(coupling, ids, groups, reference=ref, initial_charges=q_exact)
+    elif isinstance(stack, CylindricalStackProblem):
+        groups = tuple(ConductorGroup((cid,), FixedNetCharge(float(q))) for cid, q in zip(ids, q_exact))
+        ref_c = CylindricalVoltageReference(ids[0], 0.0)
+        state = _solve_coupling(
+            coupling,
+            ids,
+            groups,
+            reference=ref_c,
+            initial_charges=q_exact,
+            reference_type=CylindricalVoltageReference,
+            stack_label="cylindrical",
+        )
     else:
         groups = tuple(ConductorGroup((cid,), FixedNetCharge(float(q))) for cid, q in zip(ids, q_exact))
         state = _solve_coupling(coupling, ids, groups, initial_charges=q_exact)
@@ -976,7 +1022,7 @@ def _solve_network_core(
                             break
         raise UnsupportedProblem("planar stack voltage span outside the binary64 reference range")
 
-    stack_results: dict[str, PlanarStackSolution | SphericalStackSolution] = {}
+    stack_results: dict[str, PlanarStackSolution | SphericalStackSolution | CylindricalStackSolution] = {}
     block_charges_exact: dict[str, tuple[Fraction, ...]] = {}
     for block in problem.blocks:
         stack = block.stack
@@ -1011,6 +1057,36 @@ def _solve_network_core(
             sol_blk = _solve_planar_stack(solved_stack, fixed_voltages=v_blk)
             for pid, q_p in zip(stack.plate_ids, q_blk):
                 node_q_exact[block.terminal_nodes[pid]] += q_p
+        elif isinstance(stack, CylindricalStackProblem):
+            v_blk = tuple(node_v_exact[block.terminal_nodes[cid]] for cid in stack.conductor_ids)
+            raw_blk = _solve_cylindrical_stack(stack, fixed_voltages=v_blk)
+            q_blk = raw_blk._state.charges
+            v_floats = tuple(_representable(v, "conductor potential") for v in v_blk)
+            q_floats = tuple(_representable(q, "conductor charge") for q in q_blk)
+            solved_groups = tuple(
+                ConductorGroup((cid,), _exact_constraint(vf, ve, qf, qe))
+                for cid, vf, ve, qf, qe in zip(stack.conductor_ids, v_floats, v_blk, q_floats, q_blk)
+            )
+            has_fixed_v = any(type(g.constraint) is FixedPotential for g in solved_groups)
+            if not has_fixed_v:
+                ref_idx, ref_f = _choose_planar_reference(v_blk, v_floats)
+                solved_groups = tuple(
+                    ConductorGroup((stack.conductor_ids[i],), Floating()) if i == ref_idx else g
+                    for i, g in enumerate(solved_groups)
+                )
+                v_ref_c = CylindricalVoltageReference(stack.conductor_ids[ref_idx], ref_f)
+            else:
+                v_ref_c = None
+            solved_stack = replace(
+                stack,
+                groups=solved_groups,
+                voltage_reference=v_ref_c,
+            )
+            sol_blk = _solve_cylindrical_stack(solved_stack, fixed_voltages=v_blk)
+            for cid, q_c in zip(stack.conductor_ids, q_blk):
+                node_q_exact[block.terminal_nodes[cid]] += q_c
+            for v_id in sol_blk.breakdown_violations:
+                violations.append(f"{block.block_id}:{v_id}")
         else:
             assert block.infinity_node is not None
             v_inf = node_v_exact[block.infinity_node]
@@ -1244,6 +1320,21 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
         dv = abs(sol._node_voltages_exact[cap.node_a] - sol._node_voltages_exact[cap.node_b])
         if dv > _ZERO:
             limits.append(Fraction(cap.breakdown_voltage_v) / dv)
+    for block in problem.blocks:
+        if not isinstance(block.stack, CylindricalStackProblem):
+            continue
+        bsol = sol.stack_results[block.block_id]
+        assert isinstance(bsol, CylindricalStackSolution)
+        for g, sublayers in enumerate(bsol._gap_sublayers):
+            q_enc = abs(bsol._state.right_faces[g])
+            if q_enc == _ZERO:
+                continue
+            for lo, _hi, kappa, _ln_r, _s_layer, bd_exact in sublayers:
+                if bd_exact is None:
+                    continue
+                e_unit = q_enc / (bsol._two_pi_eps0_l * kappa * lo)
+                if e_unit > _ZERO:
+                    limits.append(bd_exact / e_unit)
     if not limits:
         raise UnsupportedProblem(
             "no voltage-stressed capacitor between the terminals specifies breakdown_voltage_v"

@@ -69,7 +69,7 @@ def test_describe_capabilities_schema_and_immutability():
     caps1 = describe_capabilities()
     assert caps1["schema"] == "conductor_sim.capabilities.v1"
     assert caps1["units"] == "SI"
-    assert len(caps1["families"]) == 10
+    assert len(caps1["families"]) == 11
     assert len(caps1["explicitly_unsupported"]) >= 5
     # Must serialize strictly with no NaN/Inf
     encoded = json.dumps(caps1, allow_nan=False)
@@ -685,6 +685,7 @@ def test_m48_sol_v1_reproducers(tmp_path: Path):
         "spherical_conductor": (cs.SphericalConductorSolution,),
         "spherical_stack": (cs.SphericalStackSolution,),
         "planar_stack": (cs.PlanarStackSolution,),
+        "cylindrical_stack": (cs.CylindricalStackSolution,),
         "capacitive_network": (cs.CapacitiveNetworkSolution,),
         "grounded_plane": (GroundedPlaneSolution,),
         "parallel_plates": (ParallelPlateSolution,),

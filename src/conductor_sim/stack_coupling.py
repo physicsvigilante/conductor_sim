@@ -11,7 +11,7 @@ from .nested_shells import _solve_linear
 from .solver import UnsupportedProblem
 from .spherical_conductor import _finite_si, _identity, _representable
 
-__all__ = ["ConductorGroup", "Floating", "PlanarVoltageReference"]
+__all__ = ["ConductorGroup", "Floating", "PlanarVoltageReference", "CylindricalVoltageReference"]
 
 _ZERO = Fraction()
 
@@ -59,6 +59,18 @@ class PlanarVoltageReference:
 
     def __post_init__(self) -> None:
         _identity(self.plate_id, "reference plate ID")
+        _finite_si(self.potential_v, "reference potential")
+
+
+@dataclass(frozen=True, slots=True)
+class CylindricalVoltageReference:
+    """Gauge for a charge-constrained coaxial cylindrical stack, without a supply."""
+
+    conductor_id: str
+    potential_v: float = 0.0
+
+    def __post_init__(self) -> None:
+        _identity(self.conductor_id, "reference conductor ID")
         _finite_si(self.potential_v, "reference potential")
 
 
@@ -149,8 +161,11 @@ def _group_layout(ids, groups):
 
 def _solve_coupling(
     coupling: _Coupling, ids: tuple[str, ...], groups: tuple[ConductorGroup, ...], *,
-    reference: PlanarVoltageReference | None = None,
+    reference: PlanarVoltageReference | CylindricalVoltageReference | None = None,
     initial_charges: tuple[Fraction, ...] | None = None,
+    reference_type: type[PlanarVoltageReference] | type[CylindricalVoltageReference] = PlanarVoltageReference,
+    stack_label: str = "planar",
+    decimal_required_total: Fraction | None = None,
 ) -> _State:
     """Collapse wired vertices and solve the charge equations on free groups."""
     group_at, members = _group_layout(ids, groups)
@@ -175,28 +190,49 @@ def _solve_coupling(
     if coupling.exterior is None:
         if prescribed:
             if reference is not None:
-                raise UnsupportedProblem("a prescribed terminal already sets the planar voltage reference")
+                raise UnsupportedProblem(f"a prescribed terminal already sets the {stack_label} voltage reference")
         else:
+            required_total = coupling.first_left_induced_c + sum(
+                (gap.left_induced_c + gap.right_induced_c for gap in coupling.gaps),
+                _ZERO,
+            )
             total = sum(targets.values(), _ZERO)
-            if total != 0:
+            if total != required_total:
                 # Also accept neutral charge sets whose authored decimal spelling
-                # sums to zero (for example 1e-9, 2e-9, -3e-9) or whose binary64
-                # SI products (for example 1*1e-9, 2*1e-9, -3*1e-9) sum to zero
-                # within floating-point rounding of the inputs.
+                # sums to the required total (for example 1e-9, 2e-9, -3e-9) or whose
+                # binary64 SI products sum to the required total within input rounding.
                 decimal_targets = (
                     {i: Fraction(str(groups[i].constraint.charge_c)) for i in targets}
                     if initial_charges is None else None
                 )
-                if decimal_targets is not None and sum(decimal_targets.values(), _ZERO) == 0:
+                req_dec = required_total if decimal_required_total is None else decimal_required_total
+                if decimal_targets is not None and sum(decimal_targets.values(), _ZERO) == req_dec:
                     targets = decimal_targets
                 else:
-                    max_abs = max((abs(float(q)) for q in targets.values()), default=0.0)
+                    max_abs = max(
+                        (abs(float(q)) for q in (*targets.values(), required_total)),
+                        default=0.0,
+                    )
                     if not (initial_charges is None and max_abs > 0.0
-                            and abs(total) <= Fraction(len(targets) * ulp(max_abs))):
-                        raise UnsupportedProblem("zero planar exterior displacement requires neutral total charge")
-            if type(reference) is not PlanarVoltageReference or reference.plate_id not in ids:
-                raise UnsupportedProblem("a charge-constrained planar stack requires a voltage reference on a plate")
-            gauge = group_at[ids.index(reference.plate_id)]
+                            and abs(total - required_total) <= Fraction((len(targets) + 1) * ulp(max_abs))):
+                        if required_total == _ZERO:
+                            raise UnsupportedProblem(
+                                f"zero {stack_label} exterior displacement requires neutral total charge"
+                            )
+                        raise UnsupportedProblem(
+                            f"zero {stack_label} exterior displacement requires conductor charges "
+                            "to balance enclosed cavity charge"
+                        )
+            ref_id = (
+                reference.plate_id if type(reference) is PlanarVoltageReference
+                else (reference.conductor_id if type(reference) is CylindricalVoltageReference else None)
+            )
+            if type(reference) is not reference_type or ref_id not in ids:
+                member_word = "plate" if reference_type is PlanarVoltageReference else "conductor"
+                raise UnsupportedProblem(
+                    f"a charge-constrained {stack_label} stack requires a voltage reference on a {member_word}"
+                )
+            gauge = group_at[ids.index(ref_id)]
             prescribed[gauge] = Fraction(reference.potential_v)
             del targets[gauge]  # Its charge equation follows from neutrality.
 
