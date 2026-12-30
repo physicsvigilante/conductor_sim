@@ -284,50 +284,63 @@ def _solve_coupling(
                         )
                         targets[pick] -= residual
                     elif exact_rounded_cavity_balance:
-                        # Exact order-invariant box-constrained feasibility projection:
-                        # each nonzero group i must stay strictly inside its own binary64
-                        # rounding cell [L_i, U_i] (and above any downstream representability
-                        # lower bound group_min_abs_charges[i]). A feasible vector summing to
-                        # required_total exists iff sum(L_i) <= required_total <= sum(U_i),
-                        # and affine interpolation Q_i = L_i + t*(U_i - L_i) is exact and
-                        # order-invariant.
-                        pad_scale = Fraction(1, 1 << 30)
+                        # Exact, padding-free, order-invariant box-constrained feasibility projection:
+                        # each nonzero group i has an exact binary64 rounding cell [L_i, U_i] with
+                        # open/closed endpoint flags (tightened by any strictly-open downstream
+                        # representability lower bound group_min_abs_charges[i]). A feasible vector
+                        # summing to required_total exists iff required_total lies in the Minkowski
+                        # sum interval (sum L_i, sum U_i), and Q_i = L_i + t*(U_i - L_i) satisfies
+                        # every open and closed bound simultaneously with zero arbitrary padding.
                         max_f64 = Fraction(sys.float_info.max)
                         lo_bounds: dict[int, Fraction] = {}
                         hi_bounds: dict[int, Fraction] = {}
+                        lo_open: dict[int, bool] = {}
+                        hi_open: dict[int, bool] = {}
                         for idx, q in targets.items():
                             if q == _ZERO:
                                 lo_bounds[idx] = _ZERO
                                 hi_bounds[idx] = _ZERO
+                                lo_open[idx] = False
+                                hi_open[idx] = False
                                 continue
                             qf = float(q)
                             prev_f = nextafter(qf, float("-inf"))
                             next_f = nextafter(qf, float("inf"))
                             cell_lo = -max_f if not isfinite(prev_f) else (q + Fraction(prev_f)) / 2
                             cell_hi = max_f if not isfinite(next_f) else (q + Fraction(next_f)) / 2
-                            eps_cell = (cell_hi - cell_lo) * pad_scale
-                            if not _is_finite_f64(cell_lo) or float(cell_lo) != qf:
-                                cell_lo += eps_cell
-                            if not _is_finite_f64(cell_hi) or float(cell_hi) != qf:
-                                cell_hi -= eps_cell
+                            l_open = (not _is_finite_f64(cell_lo)) or (float(cell_lo) != qf)
+                            h_open = (not _is_finite_f64(cell_hi)) or (float(cell_hi) != qf)
                             min_mag = _ZERO if group_min_abs_charges is None else group_min_abs_charges.get(idx, _ZERO)
                             if min_mag > _ZERO:
-                                strict_min = min_mag * (1 + pad_scale)
                                 if q > _ZERO:
-                                    cell_lo = max(cell_lo, strict_min)
+                                    if min_mag > cell_lo:
+                                        cell_lo = min_mag
+                                        l_open = True
+                                    elif min_mag == cell_lo:
+                                        l_open = True
                                 else:
-                                    cell_hi = min(cell_hi, -strict_min)
-                            if cell_lo > cell_hi:
+                                    if -min_mag < cell_hi:
+                                        cell_hi = -min_mag
+                                        h_open = True
+                                    elif -min_mag == cell_hi:
+                                        h_open = True
+                            if cell_lo > cell_hi or (cell_lo == cell_hi and (l_open or h_open)):
                                 raise UnsupportedProblem(
                                     f"zero {stack_label} exterior displacement cannot satisfy charge "
                                     "and representability bounds simultaneously"
                                 )
                             lo_bounds[idx] = cell_lo
                             hi_bounds[idx] = cell_hi
+                            lo_open[idx] = l_open
+                            hi_open[idx] = h_open
 
                         sum_lo = sum(lo_bounds.values(), _ZERO)
                         sum_hi = sum(hi_bounds.values(), _ZERO)
-                        if not (sum_lo <= required_total <= sum_hi):
+                        any_lo_open = any(lo_open.values())
+                        any_hi_open = any(hi_open.values())
+                        lo_ok = required_total > sum_lo if any_lo_open else required_total >= sum_lo
+                        hi_ok = required_total < sum_hi if any_hi_open else required_total <= sum_hi
+                        if not (lo_ok and hi_ok):
                             raise UnsupportedProblem(
                                 f"zero {stack_label} exterior displacement requires conductor charges "
                                 "to balance enclosed cavity charge"

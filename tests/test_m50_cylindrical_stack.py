@@ -1257,3 +1257,52 @@ class TestSolV4RegressionProbes:
             assert tuple(c.net_charge_c for c in sol2.conductor_results) == (-u, -9 * u)
             assert sol2.conductor_result("a").linear_charge_density_c_per_m == -u
             assert sol2.conductor_result("b").inner_sigma_c_per_m2 == -u
+
+    def test_v10_padding_free_bounds_and_polarization_representability(self):
+        from math import ulp
+
+        u = ulp(0.0)
+        # v10 P2 #1a: rounding-cell boundary without arbitrary padding
+        shells_a = (ConcentricConductor("a", 0.05, 0.1), ConcentricConductor("b", 0.2, 0.2))
+        groups_a = (ConductorGroup(("a",), FixedNetCharge(-u)), ConductorGroup(("b",), FixedNetCharge(0.0)))
+        for order in (groups_a, groups_a[::-1]):
+            sol_a = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells_a, nextafter(1.5, 0.0), order, permittivity_f_per_m=1.0,
+                    axial_line_charge_c_per_m=u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert sol_a.conductor_result("a").net_charge_c == -u
+            assert sol_a.conductor_result("b").net_charge_c == 0.0
+
+        # v10 P2 #1b: density-bound boundary without arbitrary padding
+        shells_b = (
+            ConcentricConductor("a", 0.5, 1.0),
+            ConcentricConductor("b", nextafter(7.0 / pi, 0.0), 3.0),
+        )
+        groups_b = (ConductorGroup(("a",), FixedNetCharge(0.0)), ConductorGroup(("b",), FixedNetCharge(-8 * u)))
+        for order in (groups_b, groups_b[::-1]):
+            sol_b = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells_b, 1.125, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=7 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert sol_b.conductor_result("b").net_charge_c == -8 * u
+            assert sol_b.conductor_result("b").inner_sigma_c_per_m2 == -u
+
+        # v10 P2 #2: polarization representability included in outermost-shell lower bound
+        shells_c = (ConcentricConductor("a", 0.5, 1.0), ConcentricConductor("b", 1.3, 3.0))
+        groups_c = (ConductorGroup(("a",), FixedNetCharge(-u)), ConductorGroup(("b",), FixedNetCharge(-9 * u)))
+        for order in (groups_c, groups_c[::-1]):
+            sol_c = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells_c, 1.9375, order, permittivity_f_per_m=1e-10,
+                    axial_line_charge_c_per_m=5 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert tuple(c.net_charge_c for c in sol_c.conductor_results) == (-u, -9 * u)
+            assert sol_c.gap_layer_fields[0].outer_polarization_c_per_m2 == u

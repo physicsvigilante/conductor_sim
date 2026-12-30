@@ -703,12 +703,29 @@ def _solve_cylindrical_stack(
         half_u = Fraction(ulp(0.0)) / 2
         outer_id = conductors[-1].conductor_id
         outer_r_in = Fraction(conductors[-1].inner_radius_m)
+        outer_gap_layers = gap_sublayers[-1]
         group_min_abs = {}
         for g_idx, grp in enumerate(problem.groups):
             if len(grp.members) == 1:
                 min_q = half_u * length_f
-                if grp.members[0] == outer_id and outer_r_in > _ZERO:
-                    min_q = max(min_q, half_u * two_pi_l * outer_r_in)
+                if grp.members[0] == outer_id:
+                    if outer_r_in > _ZERO:
+                        min_q = max(min_q, half_u * two_pi_l * outer_r_in)
+                    # Outermost singleton shell carries Q_enc = -Q_outer across the outermost gap,
+                    # so include all gap-layer field/displacement/polarization/bound-charge divisors.
+                    for lo, hi, kappa, _ln_r, _s_layer, _bd in outer_gap_layers:
+                        min_q = max(min_q, half_u * two_pi_l * hi)
+                        min_q = max(min_q, half_u * two_pi_eps0_l * kappa * hi)
+                        pol_factor = abs(1 - 1 / kappa)
+                        if pol_factor > _ZERO:
+                            min_q = max(min_q, half_u * two_pi_l * hi / pol_factor)
+                    if problem.gap_layers is not None:
+                        for idx_l in range(len(outer_gap_layers) - 1):
+                            _, r_if, k1, *_ = outer_gap_layers[idx_l]
+                            k2 = outer_gap_layers[idx_l + 1][2]
+                            dk = abs(1 / k2 - 1 / k1)
+                            if dk > _ZERO:
+                                min_q = max(min_q, half_u * two_pi_l * r_if / dk)
                 group_min_abs[g_idx] = min_q
 
     state = _solve_coupling(
