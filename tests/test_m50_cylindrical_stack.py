@@ -1211,3 +1211,49 @@ class TestSolV4RegressionProbes:
             assert sol2.conductor_result("a").net_charge_c == -15 * u
             assert sol2.conductor_result("b").net_charge_c == -u
             assert sol2.conductor_result("b").linear_charge_density_c_per_m == -u
+
+    def test_v9_box_feasible_four_shell_mixed_sign_and_two_shell_split(self):
+        from math import ulp
+
+        u = ulp(0.0)
+        # v9 P2 #1: 4-shell mixed-sign stack preserves all four authored charges and outer sigma_in = -u
+        shells1 = (
+            ConcentricConductor("a", 0.01, 0.02),
+            ConcentricConductor("b", 0.04, 0.06),
+            ConcentricConductor("c", 0.10, 0.15),
+            ConcentricConductor("d", 0.292, 0.35),
+        )
+        groups1 = (
+            ConductorGroup(("a",), FixedNetCharge(u)),
+            ConductorGroup(("b",), FixedNetCharge(-u)),
+            ConductorGroup(("c",), FixedNetCharge(-u)),
+            ConductorGroup(("d",), FixedNetCharge(-u)),
+        )
+        for order in (groups1, groups1[::-1]):
+            sol1 = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells1, 1.25, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=2 * u,
+                    voltage_reference=CylindricalVoltageReference("d", 0.0),
+                )
+            )
+            assert tuple(c.net_charge_c for c in sol1.conductor_results) == (u, -u, -u, -u)
+            assert sol1.conductor_result("d").inner_sigma_c_per_m2 == -u
+
+        # v9 P2 #2: 2-shell stack with tight Q_a/L and sigma_b_in bounds simultaneously satisfied
+        shells2 = (ConcentricConductor("a", 0.5, 1.0), ConcentricConductor("b", 1.43, 2.0))
+        groups2 = (
+            ConductorGroup(("a",), FixedNetCharge(-u)),
+            ConductorGroup(("b",), FixedNetCharge(-9 * u)),
+        )
+        for order in (groups2, groups2[::-1]):
+            sol2 = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells2, 1.9375, order, permittivity_f_per_m=1e-12,
+                    axial_line_charge_c_per_m=5 * u,
+                    voltage_reference=CylindricalVoltageReference("b", 0.0),
+                )
+            )
+            assert tuple(c.net_charge_c for c in sol2.conductor_results) == (-u, -9 * u)
+            assert sol2.conductor_result("a").linear_charge_density_c_per_m == -u
+            assert sol2.conductor_result("b").inner_sigma_c_per_m2 == -u

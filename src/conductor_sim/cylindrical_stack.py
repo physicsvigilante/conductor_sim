@@ -698,32 +698,32 @@ def _solve_cylindrical_stack(
         )
         return _assemble_solution(state)
 
-    modes = (
-        ("proportional", "quadratic", "equal", "tied_max")
-        if (initial_charges is None and lambda_axis != _ZERO)
-        else ("proportional",)
+    group_min_abs: dict[int, Fraction] | None = None
+    if initial_charges is None and lambda_axis != _ZERO:
+        half_u = Fraction(ulp(0.0)) / 2
+        outer_id = conductors[-1].conductor_id
+        outer_r_in = Fraction(conductors[-1].inner_radius_m)
+        group_min_abs = {}
+        for g_idx, grp in enumerate(problem.groups):
+            if len(grp.members) == 1:
+                min_q = half_u * length_f
+                if grp.members[0] == outer_id and outer_r_in > _ZERO:
+                    min_q = max(min_q, half_u * two_pi_l * outer_r_in)
+                group_min_abs[g_idx] = min_q
+
+    state = _solve_coupling(
+        coupling,
+        problem.conductor_ids,
+        problem.groups,
+        reference=problem.voltage_reference,
+        initial_charges=initial_charges,
+        reference_type=CylindricalVoltageReference,
+        stack_label="cylindrical",
+        decimal_required_total=-q_axis_dec,
+        conserved_fixed_groups=conserved_fixed_groups,
+        group_min_abs_charges=group_min_abs,
     )
-    first_exc: UnsupportedProblem | None = None
-    for mode in modes:
-        try:
-            state = _solve_coupling(
-                coupling,
-                problem.conductor_ids,
-                problem.groups,
-                reference=problem.voltage_reference,
-                initial_charges=initial_charges,
-                reference_type=CylindricalVoltageReference,
-                stack_label="cylindrical",
-                decimal_required_total=-q_axis_dec,
-                conserved_fixed_groups=conserved_fixed_groups,
-                cavity_balance_mode=mode,
-            )
-            return _assemble_solution(state)
-        except UnsupportedProblem as exc:
-            if first_exc is None:
-                first_exc = exc
-    assert first_exc is not None
-    raise first_exc
+    return _assemble_solution(state)
 
 
 def solve_cylindrical_stack(problem: CylindricalStackProblem) -> CylindricalStackSolution:
