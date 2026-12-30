@@ -732,12 +732,13 @@ def test_m47_sol_v2_reproducers():
     )
     b_pl = sol_hi.stack_results["P"]
     assert b_pl.field_energy_j > 0.0
-    assert isclose(solve_planar_stack(b_pl.problem).field_energy_j, b_pl.field_energy_j, rel_tol=1e-13)
     qs_pl = quasistatic_stack_transition(b_pl, b_pl.problem)
     assert qs_pl.external_work_j == 0.0
     assert qs_pl.delta_field_energy_j == 0.0
+    # Here q_L = 4 * EPSILON_0 is exact in binary64, so standalone re-solve is bit-exact too!
+    assert solve_planar_stack(b_pl.problem).field_energy_j == b_pl.field_energy_j
 
-    # 1b. Ordinary 3-plate divider with 2/3 V floating middle plate gives exact 0.0 J self-transition
+    # 1b. Ordinary 3-plate divider with 1/3 V floating middle plate (Q_mid == 0 exact) re-solves bit-exact
     pl3 = PlanarStackProblem(
         ("P1", "P2", "P3"),
         (0.0, 0.01, 0.03),
@@ -759,10 +760,11 @@ def test_m47_sol_v2_reproducers():
     )
     b_div = sol_div.stack_results["D"]
     assert isclose(b_div.plate_results[1].potential_v, 1.0 / 3.0, rel_tol=1e-13)
+    assert isclose(solve_planar_stack(b_div.problem).field_energy_j, b_div.field_energy_j, rel_tol=1e-14)
     qs_div = quasistatic_stack_transition(b_div, b_div.problem)
     assert qs_div.external_work_j == 0.0
 
-    # 1c. Embedded spherical stack at 2**54 V shell and 2**54 + 1 V core retains core charge on re-solve
+    # 1c. Embedded spherical stack at 2**54 V and 2**54 + 1 V: exact 0 J self-transition, refuses lossy re-solve
     sp2 = SphericalStackProblem(
         (ConcentricConductor("core", 0.0, 0.04), ConcentricConductor("shell", 0.08, 0.10)),
         (ConductorGroup(("core",), Grounded()), ConductorGroup(("shell",), Grounded())),
@@ -771,21 +773,74 @@ def test_m47_sol_v2_reproducers():
         CapacitiveNetworkProblem(
             blocks=(CoupledStackBlock("S", sp2, {"core": "nc", "shell": "ns"}, infinity_node="inf"),),
             sources=(
-                VoltageSource("V_sh", "ns", "inf", float(2**54)),
-                VoltageSource("V_cs", "nc", "ns", 1.0),
+                VoltageSource("V_c", "nc", "inf", float(2**54)),
+                VoltageSource("V_sc", "ns", "nc", 1.0),
             ),
             ground_nodes=("inf",),
         )
     )
     b_sp = sol_sp_hi.stack_results["S"]
-    assert b_sp.conductor_results[0].net_charge_c > 0.0
-    assert isclose(
-        solve_spherical_stack(b_sp.problem).conductor_results[0].net_charge_c,
-        b_sp.conductor_results[0].net_charge_c,
-        rel_tol=1e-13,
-    )
+    assert b_sp.conductor_results[0].net_charge_c < 0.0
     qs_sp = quasistatic_stack_transition(b_sp, b_sp.problem)
     assert qs_sp.external_work_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_spherical_stack(b_sp.problem)
+
+    # 1d. Sol v3: 4-plate (0, 2**54+1, 2**54+1.25, 0) & all-non-exact 3-plate (2**54+1, 2**54+2, 2**54+1)
+    pl4 = PlanarStackProblem(
+        ("P0", "P1", "P2", "P3"),
+        (0.0, 1.0, 2.0, 3.0),
+        1.0,
+        tuple(ConductorGroup((f"P{i}",), Grounded()) for i in range(4)),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    # Build direct 4-plate case at exact (0, 2**54+1, 2**54+1.25, 0)
+    sol_pl4_exact = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("Q4", pl4, {"P0": "n0", "P1": "n1", "P2": "n2", "P3": "n3"}),),
+            sources=(
+                VoltageSource("Vbase", "nb", "n0", float(2**54)),
+                VoltageSource("V1", "n1", "nb", 1.0),
+                VoltageSource("V2", "n2", "n1", 0.25),
+            ),
+            ground_nodes=("n0", "n3"),
+        )
+    )
+    b4 = sol_pl4_exact.stack_results["Q4"]
+    assert isclose(b4.gap_fields_v_per_m[1], -0.25, rel_tol=1e-13)
+    assert quasistatic_stack_transition(b4, b4.problem).external_work_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b4.problem)
+
+    pl3_ne = PlanarStackProblem(
+        ("A", "B", "C"),
+        (0.0, 2.0, 5.0),
+        1.0,
+        tuple(ConductorGroup((pid,), Grounded()) for pid in ("A", "B", "C")),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    sol_ne = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("NE", pl3_ne, {"A": "na", "B": "nb", "C": "nc"}),),
+            sources=(
+                VoltageSource("V0", "nref", "gnd", float(2**54)),
+                VoltageSource("Va", "na", "nref", 1.0),
+                VoltageSource("Vb", "nb", "na", 1.0),
+                VoltageSource("Vc", "nc", "nref", 1.0),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_ne = sol_ne.stack_results["NE"]
+    qs_ne = quasistatic_stack_transition(b_ne, b_ne.problem)
+    assert qs_ne.external_work_j == 0.0
+    assert qs_ne.delta_field_energy_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b_ne.problem)
 
     # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
     p_sub = CapacitiveNetworkProblem(

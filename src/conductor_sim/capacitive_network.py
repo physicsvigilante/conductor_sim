@@ -21,7 +21,7 @@ from .planar_stack import PlanarStackProblem, PlanarStackSolution, _solve_planar
 from .solver import UnsupportedProblem
 from .spherical_conductor import _finite_si, _identity, _representable
 from .spherical_stack import SphericalStackProblem, SphericalStackSolution, _solve_spherical_stack
-from .stack_coupling import ConductorGroup, PlanarVoltageReference, _Coupling, _solve_coupling
+from .stack_coupling import ConductorGroup, Floating, PlanarVoltageReference, _Coupling, _solve_coupling
 
 __all__ = [
     "CapacitorBranch",
@@ -907,6 +907,13 @@ def _solve_network_core(
             exceeds,
         ))
 
+    def _exact_constraint(vf: float, ve: Fraction, qf: float, qe: Fraction):
+        if Fraction(vf) == ve:
+            return FixedPotential(vf)
+        if Fraction(qf) == qe:
+            return FixedNetCharge(qf)
+        return Floating()
+
     stack_results: dict[str, PlanarStackSolution | SphericalStackSolution] = {}
     block_charges_exact: dict[str, tuple[Fraction, ...]] = {}
     for block in problem.blocks:
@@ -916,28 +923,17 @@ def _solve_network_core(
             raw_blk = _solve_planar_stack(stack, fixed_voltages=v_blk)
             q_blk = raw_blk._state.charges
             v_floats = tuple(_representable(v, "plate potential") for v in v_blk)
-            q_floats = [_representable(q, "plate charge") for q in q_blk]
-            exact_v_mask = tuple(Fraction(vf) == ve for vf, ve in zip(v_floats, v_blk))
-            if any(exact_v_mask):
-                solved_groups = tuple(
-                    ConductorGroup((pid,), FixedPotential(vf) if is_ex else FixedNetCharge(qf))
-                    for pid, vf, qf, is_ex in zip(stack.plate_ids, v_floats, q_floats, exact_v_mask)
-                )
-                solved_stack = replace(stack, groups=solved_groups, voltage_reference=None)
-            else:
-                q_res = sum((Fraction(qf) for qf in q_floats), _ZERO)
-                if q_res != _ZERO:
-                    idx_max = max(range(len(q_floats)), key=lambda j: abs(q_floats[j]))
-                    q_floats[idx_max] = float(Fraction(q_floats[idx_max]) - q_res)
-                solved_groups = tuple(
-                    ConductorGroup((pid,), FixedNetCharge(qf))
-                    for pid, qf in zip(stack.plate_ids, q_floats)
-                )
-                solved_stack = replace(
-                    stack,
-                    groups=solved_groups,
-                    voltage_reference=PlanarVoltageReference(stack.plate_ids[0], v_floats[0]),
-                )
+            q_floats = tuple(_representable(q, "plate charge") for q in q_blk)
+            solved_groups = tuple(
+                ConductorGroup((pid,), _exact_constraint(vf, ve, qf, qe))
+                for pid, vf, ve, qf, qe in zip(stack.plate_ids, v_floats, v_blk, q_floats, q_blk)
+            )
+            has_fixed_v = any(type(g.constraint) is FixedPotential for g in solved_groups)
+            solved_stack = replace(
+                stack,
+                groups=solved_groups,
+                voltage_reference=None if has_fixed_v else PlanarVoltageReference(stack.plate_ids[0], v_floats[0]),
+            )
             sol_blk = _solve_planar_stack(solved_stack, fixed_voltages=v_blk)
             for pid, q_p in zip(stack.plate_ids, q_blk):
                 node_q_exact[block.terminal_nodes[pid]] += q_p
@@ -950,11 +946,8 @@ def _solve_network_core(
             v_floats = tuple(_representable(v, "conductor potential") for v in v_blk)
             q_floats = tuple(_representable(q, "conductor charge") for q in q_blk)
             solved_groups = tuple(
-                ConductorGroup(
-                    (cid,),
-                    FixedPotential(vf) if Fraction(vf) == ve else FixedNetCharge(qf),
-                )
-                for cid, vf, ve, qf in zip(stack.conductor_ids, v_floats, v_blk, q_floats)
+                ConductorGroup((cid,), _exact_constraint(vf, ve, qf, qe))
+                for cid, vf, ve, qf, qe in zip(stack.conductor_ids, v_floats, v_blk, q_floats, q_blk)
             )
             solved_stack = replace(stack, groups=solved_groups)
             sol_blk = _solve_spherical_stack(solved_stack, fixed_voltages=v_blk)
