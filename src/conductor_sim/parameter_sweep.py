@@ -13,11 +13,16 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
 from html import escape
-import json
 from math import isfinite, nextafter, sqrt, ulp
 from pathlib import Path
 from typing import Any, Literal
 
+from ._html_report import (
+    escape_json_for_script,
+    fmt_compact as _fmt_num,
+    fmt_fraction as _fmt_fraction,
+    write_html_atomic,
+)
 from .solver import OutsideDomain, SingularField, UnsupportedProblem
 
 __all__ = [
@@ -839,37 +844,8 @@ def sweep_parameter(
     )
 
 
-def _fmt_num(val: float) -> str:
-    return f"{val:.6g}"
-
-
-def _fmt_fraction(val: Fraction) -> str:
-    """Format any exact Fraction as valid scientific/decimal text without OverflowError."""
-    try:
-        return _fmt_num(float(val))
-    except OverflowError:
-        sign = "-" if val < 0 else ""
-        a = abs(val)
-        exp10 = len(str(a.numerator)) - len(str(a.denominator))
-        scaled = a / (Fraction(10) ** exp10) if exp10 >= 0 else a * (Fraction(10) ** (-exp10))
-        while scaled >= 10:
-            scaled /= 10
-            exp10 += 1
-        while scaled < 1:
-            scaled *= 10
-            exp10 -= 1
-        return f"{sign}{float(scaled):.5g}e{exp10:+d}"
-
-
 def _safe_json_script(payload: dict[str, Any]) -> str:
-    raw = json.dumps(payload, allow_nan=False)
-    return (
-        raw.replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
+    return escape_json_for_script(payload, compact=False)
 
 
 def render_parameter_sweep_html(
@@ -1157,11 +1133,8 @@ def write_parameter_sweep_html(
     *,
     title: str | None = None,
 ) -> Path:
-    """Render and write a standalone JS-off HTML+SVG parameter sweep report."""
+    """Render and write a standalone JS-off HTML+SVG parameter sweep report atomically."""
     if not isinstance(path, (str, Path)):
         raise TypeError("path must be a str or Path")
     html = render_parameter_sweep_html(result, title=title)
-    out = Path(path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(html, encoding="utf-8")
-    return out
+    return write_html_atomic(path, html)

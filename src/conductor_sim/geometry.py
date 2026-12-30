@@ -10,6 +10,7 @@ from fractions import Fraction
 from math import copysign, fsum, hypot, sqrt, isfinite
 from sys import float_info
 
+from ._vec import dot as _dot, sub as _sub
 from .model import (
     ConductingPlane,
     SphericalShell,
@@ -20,14 +21,6 @@ from .model import (
 )
 
 _MIN_NORMAL = float_info.min
-
-
-def _sub(a, b):
-    return tuple(x-y for x, y in zip(a,b))
-
-
-def _dot(a, b):
-    return sum(x*y for x, y in zip(a,b))
 
 
 def _segment_roots(a, b, c):

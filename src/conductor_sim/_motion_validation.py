@@ -6,6 +6,8 @@ It does not certify arbitrary user-edited trajectories against a force law.
 """
 from math import fsum, hypot, isclose, isfinite, ulp
 
+from ._vec import dot_exact_sum as _dot, sub as _sub
+
 
 _VECTOR_FIELDS = ('position_m', 'displacement_m', 'velocity_m_s',
                   'acceleration_m_s2', 'force_n')
@@ -30,18 +32,10 @@ def _safe_fsum(values):
         return float('inf')
 
 
-def _dot(a, b):
-    return fsum(x*y for x, y in zip(a, b))
-
-
 def _gravity_planar_velocity_ok(velocity, normal, tilted_plane: bool, v_n_prefix: float) -> bool:
     """Shared planar-velocity symmetry predicate used by both integrator and saved viewer."""
     v_tol = 5e-9 * hypot(*velocity) + (64.0 * ulp(v_n_prefix) if tilted_plane and v_n_prefix > 0.0 else 0.0)
     return abs(_dot(velocity, normal)) <= v_tol
-
-
-def _sub(a, b):
-    return tuple(x-y for x, y in zip(a, b))
 
 
 def _close(a, b):

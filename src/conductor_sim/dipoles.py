@@ -11,15 +11,12 @@ import json
 from math import cos, fsum, hypot, isfinite, sin, ulp
 import re
 
+from ._vec import cross as _cross
 from .model import EPSILON_0
 from .prescribed_fields import (PrescribedField, UniformElectricField,
     _dot, _mul, _number, _sub, _unit, _vector)
 from .solver import SingularField, UnsupportedProblem
 from .structural_scenarios import NamedSource
-
-
-def _cross(a, b):
-    return (a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0])
 
 
 def _sum(vectors):

@@ -191,6 +191,8 @@ class TestChargeMotionSpec:
 
 @dataclass(frozen=True, slots=True)
 class TestChargeSample:
+    __test__: ClassVar[bool] = False
+
     time_s: float
     displacement_m: Vector3
     position_m: Vector3
@@ -218,6 +220,8 @@ class TestChargeSample:
 
 @dataclass(frozen=True, slots=True)
 class TestChargeEvent:
+    __test__: ClassVar[bool] = False
+
     kind: str
     time_s: float
     position_m: Vector3
@@ -226,6 +230,8 @@ class TestChargeEvent:
 
 @dataclass(frozen=True, slots=True)
 class TestChargeMotionResult:
+    __test__: ClassVar[bool] = False
+
     spec: TestChargeMotionSpec
     samples: tuple[TestChargeSample, ...]
     events: tuple[TestChargeEvent, ...]
