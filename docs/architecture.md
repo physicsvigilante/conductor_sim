@@ -21,7 +21,7 @@ LLM / human discovery (`facade.describe_capabilities`, `python -m conductor_sim 
   -> whole-model geometry / boundary / topology qualification
   -> exact rational or certified analytical solver (`solve_model` / `solve_*`)
   -> uniform structured summary & invariant checks (`summarize_result`)
-  -> offline HTML+SVG presentation of actual solved data (`export_html_report`)
+  -> offline HTML presentation of actual solved data (`export_html_report`)
 ```
 
 `facade.py` is strictly a **thin discovery, exact-type dispatch, summary, and reporting facade**—it performs no silent coercion, adds no hidden approximations, and delegates directly to the qualified solvers and offline viewers.

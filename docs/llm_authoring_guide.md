@@ -19,7 +19,7 @@ This compact reference is designed for LLMs and engineers authoring JEE Advanced
 | 2–N parallel conducting plates + wires + series dielectric layers + switching | `PlanarStackProblem` | `solve_model` (`solve_planar_stack`), `switch_conductor_stack`, `quasistatic_stack_transition` | `export_html_report` |
 | Capacitor circuits (bridges, cubes, ladders) + floating/grounded batteries + switches + breakdown + coupled stacks | `CapacitiveNetworkProblem` | `solve_model` (`solve_capacitive_network`), `equivalent_capacitance_f`, `max_safe_terminal_voltage_v`, `switch_capacitive_network`, `quasistatic_network_transition` | `export_html_report` |
 | 1 grounded infinite plane or 2 facing parallel plates with 3D slab charges | `ElectrostaticProblem` + `ConductingPlane` | `solve_model` (`GroundedPlaneBackend` / `ParallelPlateBackend`), `force_energy` | — |
-| Fixed nonresponding charge distributions (point, uniform, sphere, shell, 3D ring, disk-axis, rod) | `PrescribedField` | `.potential_at(r)`, `.field_at(r)` | — |
+| Fixed nonresponding charge distributions (point, uniform, sphere, shell, 3D ring, disk-axis, rod) | `PrescribedField` | `.potential_at(r)`, `.electric_field_at(r)` | — |
 | Single-particle 1D/2D dynamics & gravity-coupled 1D equilibria | `Motion1DSpec`, `Motion2DSpec`, `TestChargeMotionSpec` | `solve_model`, `find_1d_equilibria` | — |
 | Finite rigid electric dipole in prescribed static fields | `DipoleModel`, `DipoleMotionSpec` | `solve_model` (`observe_dipole` / `integrate_dipole_motion`) | — |
 
@@ -28,7 +28,9 @@ This compact reference is designed for LLMs and engineers authoring JEE Advanced
 ### Uniform Discovery, Solve, Verify, Report
 ```python
 from conductor_sim import (
-    describe_capabilities,
+    CapacitiveNetworkProblem,
+    CapacitorBranch,
+    VoltageSource,
     find_capabilities,
     solve_model,
     summarize_result,
@@ -36,10 +38,15 @@ from conductor_sim import (
 )
 
 matches = find_capabilities("capacitor switch dielectric")
+problem = CapacitiveNetworkProblem(
+    capacitors=(CapacitorBranch("C1", "in", "gnd", 2e-6, breakdown_voltage_v=100.0),),
+    sources=(VoltageSource("V", "in", "gnd", 50.0),),
+    ground_nodes=("gnd",),
+)
 sol = solve_model(problem)
 summary = summarize_result(sol)
 assert summary["invariants"].get("all_within_breakdown_limits", True)
-export_html_report(sol, "output/report.html")
+export_html_report(sol, "output/report.html")  # JS-off HTML+SVG (interactive Canvas/HTML for spherical slices)
 ```
 
 ### Sphere with Off-Center Cavity Charge + Uniform Background Field (M42a/M44)

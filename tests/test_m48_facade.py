@@ -499,3 +499,175 @@ def test_test_charge_motion_spec_hygiene():
         sample_interval_s=0.005,
     )
     assert "__test__" not in dataclasses.asdict(spec)
+
+
+def test_m48_sol_v1_reproducers(tmp_path: Path):
+    # P1: examples/capacitive_network_switching.py accepts --out
+    ex_path = Path(__file__).resolve().parents[1] / "examples" / "capacitive_network_switching.py"
+    proc = subprocess.run(
+        [sys.executable, str(ex_path), "--out", str(tmp_path / "m47")],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0
+
+    # P2 #1a: indeterminate ground-pin transfers (None) on state, switch, and quasistatic summaries
+    p_gloop = CapacitiveNetworkProblem(
+        capacitors=(CapacitorBranch("C1", "g1", "g2", 1e-6),),
+        switches=(IdealSwitch("S1", "g1", "g2", closed=True),),
+        ground_nodes=("g1", "g2"),
+    )
+    sol_gloop = solve_model(p_gloop)
+    s_gloop = summarize_result(sol_gloop)
+    assert s_gloop["observables"]["ground_pin_transfers_c"]["g1"] is None
+    assert s_gloop["observables"]["ground_pin_transfers_c"]["g2"] is None
+    json.dumps(s_gloop, allow_nan=False)
+
+    sw_gloop = switch_capacitive_network(sol_gloop, switches=(IdealSwitch("S1", "g1", "g2", closed=True),))
+    json.dumps(summarize_result(sw_gloop), allow_nan=False)
+
+    qs_gloop = quasistatic_network_transition(
+        sol_gloop,
+        CapacitiveNetworkProblem(
+            capacitors=(CapacitorBranch("C1", "g1", "g2", 2e-6),),
+            switches=(IdealSwitch("S1", "g1", "g2", closed=True),),
+            ground_nodes=("g1", "g2"),
+        ),
+    )
+    json.dumps(summarize_result(qs_gloop), allow_nan=False)
+
+    # P2 #1b: raw node_initial_charges_c leaves initial_field_energy_j as None
+    p_rawq = CapacitiveNetworkProblem(
+        capacitors=(CapacitorBranch("C1", "a", "gnd", 1e-6),),
+        ground_nodes=("gnd",),
+        node_initial_charges_c={"a": 1e-9},
+    )
+    s_rawq = summarize_result(solve_model(p_rawq))
+    assert s_rawq["observables"]["initial_field_energy_j"] is None
+    assert s_rawq["invariants"]["energy_balance_residual_j"] is None
+    json.dumps(s_rawq, allow_nan=False)
+
+    # P2 #2a: exact rational network energy balance without rounded-float 0.5 J artifact
+    p_big_before = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C_small", "a", "gnd", 1.0),
+            CapacitorBranch("C_big", "b", "gnd", 1e30),
+        ),
+        sources=(
+            VoltageSource("V1", "in1", "gnd", 1.0),
+            VoltageSource("V2", "b", "gnd", 1.0),
+        ),
+        switches=(IdealSwitch("S", "in1", "a", closed=False),),
+        ground_nodes=("gnd",),
+    )
+    sw_big = switch_capacitive_network(
+        solve_model(p_big_before),
+        switches=(IdealSwitch("S", "in1", "a", closed=True),),
+    )
+    s_big_after = summarize_result(sw_big.after)
+    assert s_big_after["invariants"]["energy_balance_residual_j"] == 0.0
+
+    # P2 #2b: exact _RootSum sphere charge balance without rounded-float -1e-12 C artifact
+    p_huge_cav = SphericalConductorProblem(
+        outer_radius_m=0.1,
+        constraint=FixedNetCharge(1e-12),
+        cavities=(SphericalCavity("c", center_m=(0.0, 0.0, 0.0), radius_m=0.03),),
+        sources=(SphericalPointSource("q", 1e9, (0.0, 0.0, 0.0)),),
+        conductor_id="S_huge",
+    )
+    s_huge_cav = summarize_result(solve_model(p_huge_cav))
+    assert s_huge_cav["invariants"]["outer_plus_inner_minus_net_charge_c"] == 0.0
+
+    # P2 #3: centered-cavity 1D & 2D motion selects ImageChargeShellBackend and completes off-center
+    p_centered = ElectrostaticProblem(
+        charges=(PointCharge(1e-9, (0.0, 0.0, 0.0)),),
+        conductors=(SphericalShell(0.1, 0.2, Grounded(), (0.0, 0.0, 0.0), "shell"),),
+    )
+    r1 = solve_model(
+        Motion1DSpec(
+            problem=p_centered,
+            charge_index=0,
+            mass_kg=1e-3,
+            axis=(1.0, 0.0, 0.0),
+            initial_velocity_m_s=0.01,
+            duration_s=0.02,
+            sample_interval_s=0.01,
+        )
+    )
+    assert r1.termination == "duration"
+    r2 = solve_model(
+        Motion2DSpec(
+            problem=p_centered,
+            charge_index=0,
+            mass_kg=1e-3,
+            initial_velocity_m_s=(0.01, 0.0, 0.0),
+            duration_s=0.02,
+            sample_interval_s=0.01,
+        )
+    )
+    assert r2.termination == "duration"
+
+    # P2 #4: Motion dispatch enforces exact ElectrostaticProblem type on nested problem
+    class SubProblem(ElectrostaticProblem):
+        pass
+
+    sub_p = SubProblem(
+        charges=(PointCharge(1e-9, (0.0, 0.0, 0.1)),),
+        conductors=(ConductingPlane((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), Grounded(), "plane"),),
+    )
+    with pytest.raises(UnsupportedProblem):
+        solve_model(
+            Motion1DSpec(
+                problem=sub_p,
+                charge_index=0,
+                mass_kg=1e-3,
+                axis=(0.0, 0.0, 1.0),
+                initial_velocity_m_s=0.0,
+                duration_s=0.01,
+                sample_interval_s=0.005,
+            )
+        )
+    with pytest.raises(UnsupportedProblem):
+        solve_model(
+            Motion2DSpec(
+                problem=sub_p,
+                charge_index=0,
+                mass_kg=1e-3,
+                initial_velocity_m_s=(0.01, 0.0, 0.0),
+                duration_s=0.01,
+                sample_interval_s=0.005,
+            )
+        )
+
+    # P2 #5: legacy FieldSolution with infinite potential stays strictly JSON-serializable
+    p_inf = ElectrostaticProblem(
+        charges=(PointCharge(1e300, (0.0, 0.0, 0.0)),),
+        conductors=(SphericalShell(1e-100, 1e-99, FixedNetCharge(0.0), (0.0, 0.0, 0.0), "shell"),),
+    )
+    s_inf = summarize_result(solve_model(p_inf))
+    assert s_inf["observables"]["conductors"][0]["potential_v"] is None
+    assert any("non-finite" in lim for lim in s_inf["limits"])
+    json.dumps(s_inf, allow_nan=False)
+
+    # P2 #6: dipole validation catches huge int OverflowError and half-None net_force/torque
+    base_dip = {
+        "schema": "conductor_sim.dipole_observation.v1",
+        "dipole_moment_c_m": [1.0, 0.0, 0.0],
+        "interaction_energy_j": 1.0,
+        "net_force_n": [0.0, 0.0, 0.0],
+        "torque_n_m": [0.0, 0.0, 0.0],
+        "positive_position_m": [0.01, 0.0, 0.0],
+        "negative_position_m": [-0.01, 0.0, 0.0],
+        "torque_origin_m": [0.0, 0.0, 0.0],
+    }
+    with pytest.raises(UnsupportedProblem):
+        summarize_result({**base_dip, "interaction_energy_j": 10**400})
+    with pytest.raises(UnsupportedProblem):
+        summarize_result({**base_dip, "net_force_n": None})
+
+    # P2 #7: PrescribedField.electric_field_at & whole-word search ("break" does not match "breakdown")
+    assert hasattr(PrescribedField, "electric_field_at")
+    assert find_capabilities("break") == []
+    assert find_capabilities("breakdown")[0]["family_id"] == "capacitive_network"
+    assert find_capabilities("capacitors")[0]["family_id"] == "capacitive_network"

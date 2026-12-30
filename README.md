@@ -45,8 +45,8 @@ See the [LLM golden-path authoring guide](docs/llm_authoring_guide.md), the full
 
 | Physical system | Canonical entry points | Key observables & reports |
 | --- | --- | --- |
-| **Single connected sphere** + 0–N spherical cavities + 3D interior/exterior charges + optional uniform $\mathbf{E}_0$ ([M44](docs/m44_uniform_field_sphere.md), [M46](docs/m46_composable_observables_and_visuals.md)) | `SphericalConductorProblem`, `SphericalCavity`, `SphericalPointSource`, `UniformBackgroundField`, `solve_spherical_conductor` / `solve_model` | Exact $V$, $Q$, face charges, local $V/\mathbf{E}/\sigma$, Maxwell pressure, induced dipole, `force_energy`, interactive offline slice HTML+SVG viewer |
-| **Concentric spherical stack** (1–N solid/thick/thin shells) + wires + layered dielectrics + switching (M42b/M43/[M46](docs/m46_composable_observables_and_visuals.md)) | `SphericalStackProblem`, `ConcentricConductor`, `ConductorGroup`, `DielectricLayer`, `solve_spherical_stack`, `switch_conductor_stack`, `quasistatic_stack_transition` | Exact $V$, $Q$, bound charges $\sigma_b$, $C$-matrix, switch Thomson heat, reversible endpoint work, offline slice HTML+SVG viewer |
+| **Single connected sphere** + 0–N spherical cavities + 3D interior/exterior charges + optional uniform $\mathbf{E}_0$ ([M44](docs/m44_uniform_field_sphere.md), [M46](docs/m46_composable_observables_and_visuals.md)) | `SphericalConductorProblem`, `SphericalCavity`, `SphericalPointSource`, `UniformBackgroundField`, `solve_spherical_conductor` / `solve_model` | Exact $V$, $Q$, face charges, local $V/\mathbf{E}/\sigma$, Maxwell pressure, induced dipole, `force_energy`, interactive offline Canvas/HTML slice viewer |
+| **Concentric spherical stack** (1–N solid/thick/thin shells) + wires + layered dielectrics + switching (M42b/M43/[M46](docs/m46_composable_observables_and_visuals.md)) | `SphericalStackProblem`, `ConcentricConductor`, `ConductorGroup`, `DielectricLayer`, `solve_spherical_stack`, `switch_conductor_stack`, `quasistatic_stack_transition` | Exact $V$, $Q$, bound charges $\sigma_b$, $C$-matrix, switch Thomson heat, reversible endpoint work, interactive offline Canvas/HTML slice viewer |
 | **Planar parallel-plate stack** (2–N plates) + wires + series dielectrics + switching (M42b/M43/[M46](docs/m46_composable_observables_and_visuals.md)) | `PlanarStackProblem`, `PlanarVoltageReference`, `ConductorGroup`, `DielectricLayer`, `solve_planar_stack`, `switch_conductor_stack`, `quasistatic_stack_transition` | Exact per-plate $V/Q/\sigma$, per-layer $D/E/P$, $\sigma_b$, $C$-matrix, switch heat & reversible work, JS-off 1D HTML+SVG report |
 | **Composable capacitive networks** + floating/grounded batteries + switches + breakdown + coupled stacks ([M47](docs/m47_capacitive_networks.md)) | `CapacitiveNetworkProblem`, `CapacitorBranch`, `CoupledStackBlock`, `VoltageSource`, `IdealSwitch`, `solve_capacitive_network`, `equivalent_capacitance_f`, `max_safe_terminal_voltage_v`, `switch_capacitive_network`, `quasistatic_network_transition` | Exact rational MNA $V/Q/U$, bridges/cubes $C_{\text{eq}}$, safe voltage limits, per-switch & ground-pin charge ledgers, battery work & Thomson heat, live `PlanarStack`/`SphericalStack` coupling, JS-off HTML+SVG report |
 | **Grounded plane & parallel plates** with 3D point charges | `ElectrostaticProblem`, `ConductingPlane`, `GroundedPlaneBackend`, `ParallelPlateBackend`, `solve_model` | Certified local $V/\mathbf{E}/\sigma$, `force_energy` |
@@ -58,7 +58,7 @@ See the [LLM golden-path authoring guide](docs/llm_authoring_guide.md), the full
 
 ```sh
 python examples/llm_golden_path_workflow.py --output-dir output/m48
-python examples/capacitive_network_switching.py --output-dir output/m47
+python examples/capacitive_network_switching.py --out output/m47
 ```
 
 Legacy source-backed workbook walkthroughs (M36–M41a) remain available; see [M41a source trial](docs/m41a.md) and [M40b spherical atlas](docs/m40b.md).

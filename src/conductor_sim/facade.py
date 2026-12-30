@@ -10,7 +10,8 @@ Provides a thin, zero-magic entry layer over conductor_sim's canonical composabl
 - ``summarize_result(result)``: uniform JSON-serializable SI summary with automated physical
   invariants and explicit limits.
 - ``render_html_report(result, ...)`` / ``export_html_report(result, path, ...)``: unified
-  offline HTML+SVG report generation across supported composable families.
+  offline HTML report generation (interactive Canvas/HTML for spherical slices; JS-off
+  HTML+SVG for planar stacks and capacitive networks).
 """
 
 from __future__ import annotations
@@ -22,6 +23,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from ._spherical_precision import _RootSum
 from .analytical import ConcentricShellBackend, ConcentricShellSolution
 from .capacitive_network import (
     CapacitiveNetworkProblem,
@@ -158,8 +160,9 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
             "piecewise-homogeneous series dielectric layers, switching heat, and reversible slab/spacing work (M42b/M43/M46)."
         ),
         "keywords": [
-            "parallel plate", "plates", "planar", "slab", "dielectric", "bound charge", "capacitor",
-            "switch", "quasistatic", "capacitance matrix", "surface density", "1d",
+            "parallel plate", "plates", "planar", "slab", "dielectric", "bound charge",
+            "parallel plate capacitor", "switch", "quasistatic", "capacitance matrix",
+            "surface density", "1d",
         ],
         "problem_types": ["PlanarStackProblem"],
         "solve_entrypoints": ["solve_planar_stack", "solve_model"],
@@ -239,7 +242,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "report_supported": False,
         "hard_limits": [
             "Admitted local V/E/sigma values are certified within 1% and sign-correct; uncertified lateral samples raise OutsideDomain.",
-            "Infinite-plate total charge is None.",
+            "Infinite-plate total charge is None for nonzero plate voltage difference; equal-potential plates with interior charges report finite induced totals.",
         ],
         "supersedes_legacy": [],
     },
@@ -255,9 +258,9 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
             "charged shell", "point charge", "nonresponding",
         ],
         "problem_types": ["PrescribedField"],
-        "solve_entrypoints": ["PrescribedField.potential_at", "PrescribedField.field_at"],
+        "solve_entrypoints": ["PrescribedField.potential_at", "PrescribedField.electric_field_at"],
         "transition_entrypoints": [],
-        "supported_observables": ["potential_at", "field_at"],
+        "supported_observables": ["potential_at", "electric_field_at"],
         "report_supported": False,
         "hard_limits": [
             "No conductor back-reaction; never add separately solved responding-conductor solutions.",
@@ -354,7 +357,7 @@ Use strict SI units (m, C, V, F, N, J, s, kg). Never superpose separately solved
 5. Grounded infinite plane or 2 facing parallel plates with slab point charges:
    ElectrostaticProblem -> solve_model(p)  [GroundedPlaneBackend / ParallelPlateBackend]
 6. Fixed nonresponding sources (point, uniform, sphere, shell, 3D ring, disk-axis, rod):
-   PrescribedField((...)) -> .potential_at(r), .field_at(r)
+   PrescribedField((...)) -> .potential_at(r), .electric_field_at(r)
 7. 1D/2D single-particle dynamics & gravity-coupled 1D equilibria:
    Motion1DSpec / Motion2DSpec / TestChargeMotionSpec -> solve_model(spec); find_1d_equilibria(...)
 8. Finite rigid electric dipole in prescribed static fields:
@@ -366,7 +369,7 @@ from conductor_sim import solve_model, summarize_result, export_html_report
 
 sol = solve_model(problem)              # exact/certified solver; refuses unsupported regimes explicitly
 summary = summarize_result(sol)         # JSON-safe observables + conservation/breakdown invariants
-export_html_report(sol, "report.html")  # offline HTML+SVG report (spherical, planar, capacitive networks)
+export_html_report(sol, "report.html")  # offline HTML report (Canvas/HTML for spheres; JS-off HTML+SVG for planar/networks)
 ```
 
 ## 3. Sign & Verification Conventions
@@ -384,6 +387,19 @@ _ELECTROSTATIC_ANALYTICAL_BACKENDS = (
     GroundedPlaneBackend,
     ParallelPlateBackend,
     ConcentricShellBackend,
+    ImageChargeShellBackend,
+    MultiImageShellBackend,
+    NestedShellBackend,
+    ExternalGroundedSphereBackend,
+    ExternalIsolatedSphereBackend,
+    ExternalMultiSphereBackend,
+)
+
+# Motion integrators displace the charge off center, so stationary-only ConcentricShellBackend
+# must not shadow ImageChargeShellBackend / MultiImageShellBackend.
+_MOTION_ANALYTICAL_BACKENDS = (
+    GroundedPlaneBackend,
+    ParallelPlateBackend,
     ImageChargeShellBackend,
     MultiImageShellBackend,
     NestedShellBackend,
@@ -420,12 +436,26 @@ def describe_capabilities() -> dict[str, Any]:
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
 
+def _norm_token(tok: str) -> str:
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith(("ches", "shes", "xes", "zes")):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
+        return tok[:-1]
+    return tok
+
+
 def _words(text: str) -> set[str]:
-    return set(_WORD_RE.findall(text.lower()))
+    out: set[str] = set()
+    for tok in _WORD_RE.findall(text.lower()):
+        out.add(tok)
+        out.add(_norm_token(tok))
+    return out
 
 
 def find_capabilities(query: str) -> list[dict[str, Any]]:
-    """Search canonical composable families by word-boundary keyword/phrase relevance."""
+    """Search canonical composable families by exact whole-word keyword/phrase relevance."""
     if not isinstance(query, str):
         raise TypeError("query must be a string")
     raw = query.strip().lower()
@@ -447,25 +477,25 @@ def find_capabilities(query: str) -> list[dict[str, Any]]:
             + entry["supersedes_legacy"]
         ))
         w_text = _words(f"{entry['title']} {entry['when_to_use']}")
-        hay_phrases = [entry["family_id"].replace("_", " ").lower(), *(k.lower() for k in entry["keywords"])]
+        hay_phrases = {
+            entry["family_id"].replace("_", " ").lower(),
+            *(k.lower() for k in entry["keywords"]),
+        }
+        norm_raw = " ".join(_norm_token(t) for t in tokens)
 
         score = 0
-        if raw in hay_phrases:
+        if raw in hay_phrases or norm_raw in hay_phrases:
             score += 10
-        for tok in tokens:
-            if tok in w_id:
+        for raw_tok in tokens:
+            tok = _norm_token(raw_tok)
+            if raw_tok in w_id or tok in w_id:
                 score += 4
-            elif tok in w_kw:
+            elif raw_tok in w_kw or tok in w_kw:
                 score += 3
-            elif tok in w_types:
+            elif raw_tok in w_types or tok in w_types:
                 score += 2
-            elif tok in w_text:
+            elif raw_tok in w_text or tok in w_text:
                 score += 1
-            elif len(tok) >= 4:
-                if any(w.startswith(tok) for w in w_id | w_kw):
-                    score += 2
-                elif any(w.startswith(tok) for w in w_types | w_text):
-                    score += 1
         if score > 0:
             scored.append((score, -idx, deepcopy(entry)))
 
@@ -478,8 +508,13 @@ def llm_authoring_guide() -> str:
     return _LLM_GUIDE_TEXT
 
 
-def _select_analytical_backend(problem: ElectrostaticProblem) -> Any:
-    for backend_cls in _ELECTROSTATIC_ANALYTICAL_BACKENDS:
+def _select_analytical_backend(problem: Any, *, for_motion: bool = False) -> Any:
+    if type(problem) is not ElectrostaticProblem:
+        raise UnsupportedProblem(
+            f"expected an exact ElectrostaticProblem, got {type(problem).__name__!r}"
+        )
+    candidates = _MOTION_ANALYTICAL_BACKENDS if for_motion else _ELECTROSTATIC_ANALYTICAL_BACKENDS
+    for backend_cls in candidates:
         backend = backend_cls()
         if backend.supports(problem):
             return backend
@@ -503,9 +538,9 @@ def solve_model(problem: Any) -> Any:
     if cls is CapacitiveNetworkProblem:
         return solve_capacitive_network(problem)
     if cls is Motion1DSpec:
-        return integrate_motion_1d(problem, _select_analytical_backend(problem.problem))
+        return integrate_motion_1d(problem, _select_analytical_backend(problem.problem, for_motion=True))
     if cls is Motion2DSpec:
-        return integrate_motion_2d(problem, _select_analytical_backend(problem.problem))
+        return integrate_motion_2d(problem, _select_analytical_backend(problem.problem, for_motion=True))
     if cls is TestChargeMotionSpec:
         return integrate_test_charge(problem)
     if cls is DipoleModel:
@@ -532,10 +567,28 @@ def _safe_optional(getter: Any, label: str, limits: list[str]) -> Any:
 
 def _safe_fraction_float(value: Fraction, label: str, limits: list[str]) -> float | None:
     try:
-        return float(value)
+        out = float(value)
     except OverflowError:
         limits.append(f"{label}: outside binary64 range")
         return None
+    if not isfinite(out):
+        limits.append(f"{label}: non-finite value omitted for strict JSON")
+        return None
+    return out
+
+
+def _safe_finite_float(value: Any, label: str, limits: list[str]) -> float | None:
+    if value is None:
+        return None
+    try:
+        out = float(value)
+    except OverflowError:
+        limits.append(f"{label}: outside binary64 range")
+        return None
+    if not isfinite(out):
+        limits.append(f"{label}: non-finite value omitted for strict JSON")
+        return None
+    return out
 
 
 def _json_vec(vec: tuple[float, ...] | list[float]) -> list[float]:
@@ -586,15 +639,21 @@ def _summarize_spherical_conductor(result: SphericalConductorSolution) -> dict[s
     else:
         limits.append("background_induced_dipole_c_m and outer_wall_force_n require UniformBackgroundField.")
 
-    charge_balance_exact = (
-        Fraction(result.outer_surface_charge_c)
-        + sum((Fraction(v) for v in inner_q.values()), Fraction())
-        - Fraction(result.net_charge_c)
+    inner_exact = sum(
+        (-sum((s.charge_c for s in k.sites), Fraction())
+         for r, k in result._kernels.items() if r.cavity_id is not None),
+        Fraction(),
+    )
+    balance_exact = _RootSum(inner_exact)
+    balance_exact.add_scaled(result._outer_charge, Fraction(1))
+    balance_exact.add_scaled(result._net_charge, Fraction(-1))
+    balance_c = _safe_optional(
+        lambda: balance_exact.rounded("outer_plus_inner_minus_net_charge_c"),
+        "outer_plus_inner_minus_net_charge_c",
+        limits,
     )
     invariants = {
-        "outer_plus_inner_minus_net_charge_c": _safe_fraction_float(
-            charge_balance_exact, "outer_plus_inner_minus_net_charge_c", limits
-        ),
+        "outer_plus_inner_minus_net_charge_c": balance_c,
         "background_field_present": has_bg,
     }
     return _base_summary("spherical_conductor", result, obs, invariants, limits)
@@ -619,7 +678,7 @@ def _summarize_spherical_stack(result: SphericalStackSolution) -> dict[str, Any]
         for r in result.conductor_results
     ]
     total_q = _safe_fraction_float(
-        sum((Fraction(r.net_charge_c) for r in result.conductor_results), Fraction()),
+        sum(result._state.charges, Fraction()),
         "total_conductor_charge_c",
         limits,
     )
@@ -653,7 +712,7 @@ def _summarize_planar_stack(result: PlanarStackSolution) -> dict[str, Any]:
         for r in result.plate_results
     ]
     total_q = _safe_fraction_float(
-        sum((Fraction(r.net_charge_c) for r in result.plate_results), Fraction()),
+        sum(result._state.charges, Fraction()),
         "total_plate_charge_c",
         limits,
     )
@@ -678,6 +737,16 @@ def _summarize_capacitive_network(result: CapacitiveNetworkSolution) -> dict[str
     if indeterminate_switches:
         limits.append(
             f"Switch charge transfers are physically indeterminate (loop) for: {', '.join(indeterminate_switches)}."
+        )
+    indeterminate_grounds = [k for k, v in result.ground_pin_transfers_c.items() if v is None]
+    if indeterminate_grounds:
+        limits.append(
+            f"Ground-pin charge transfers are physically indeterminate (ground loop) for: {', '.join(indeterminate_grounds)}."
+        )
+    if result.initial_field_energy_j is None:
+        limits.append(
+            "initial_field_energy_j and energy_dissipated_j are None because raw node_initial_charges_c "
+            "do not define a unique pre-connection electrostatic field energy."
         )
     obs = {
         "node_potentials_v": {k: float(v) for k, v in result.node_potentials_v.items()},
@@ -707,20 +776,24 @@ def _summarize_capacitive_network(result: CapacitiveNetworkSolution) -> dict[str
         "switch_charge_transfers_c": {
             k: None if v is None else float(v) for k, v in result.switch_charge_transfers_c.items()
         },
-        "ground_pin_transfers_c": {k: float(v) for k, v in result.ground_pin_transfers_c.items()},
+        "ground_pin_transfers_c": {
+            k: None if v is None else float(v) for k, v in result.ground_pin_transfers_c.items()
+        },
         "charge_delivered_to_ground_c": float(result.charge_delivered_to_ground_c),
         "coupled_stack_ids": list(result.stack_results.keys()),
-        "initial_field_energy_j": float(result.initial_field_energy_j),
+        "initial_field_energy_j": (
+            None if result.initial_field_energy_j is None else float(result.initial_field_energy_j)
+        ),
         "final_field_energy_j": float(result.final_field_energy_j),
         "total_supply_work_j": float(result.total_supply_work_j),
         "energy_dissipated_j": None if result.energy_dissipated_j is None else float(result.energy_dissipated_j),
         "breakdown_violations": list(result.breakdown_violations),
     }
-    if result.energy_dissipated_j is not None:
+    if result._dissipated_energy_exact is not None and result._initial_energy_exact is not None:
         residual = _safe_fraction_float(
-            Fraction(result.total_supply_work_j)
-            - (Fraction(result.final_field_energy_j) - Fraction(result.initial_field_energy_j))
-            - Fraction(result.energy_dissipated_j),
+            result._total_supply_work_exact
+            - (result._final_energy_exact - result._initial_energy_exact)
+            - result._dissipated_energy_exact,
             "energy_balance_residual_j",
             limits,
         )
@@ -783,12 +856,24 @@ def _summarize_network_transition(
     limits: list[str] = [result.idealization] if is_qs else [
         "Static before/after ideal capacitive network switch (no RC transient)."
     ]
+    indeterminate_switches = [k for k, v in result.switch_charge_transfers_c.items() if v is None]
+    if indeterminate_switches:
+        limits.append(
+            f"Switch charge transfers are physically indeterminate (loop) for: {', '.join(indeterminate_switches)}."
+        )
+    indeterminate_grounds = [k for k, v in result.ground_pin_transfers_c.items() if v is None]
+    if indeterminate_grounds:
+        limits.append(
+            f"Ground-pin charge transfers are physically indeterminate (ground loop) for: {', '.join(indeterminate_grounds)}."
+        )
     obs: dict[str, Any] = {
         "node_delta_q_c": {k: float(v) for k, v in result.node_delta_q_c.items()},
         "switch_charge_transfers_c": {
             k: None if v is None else float(v) for k, v in result.switch_charge_transfers_c.items()
         },
-        "ground_pin_transfers_c": {k: float(v) for k, v in result.ground_pin_transfers_c.items()},
+        "ground_pin_transfers_c": {
+            k: None if v is None else float(v) for k, v in result.ground_pin_transfers_c.items()
+        },
         "charge_delivered_to_ground_c": float(result.charge_delivered_to_ground_c),
         "initial_field_energy_j": float(result.initial_field_energy_j),
         "final_field_energy_j": float(result.final_field_energy_j),
@@ -886,13 +971,13 @@ def _summarize_field_solution(result: Any) -> dict[str, Any]:
     for c in result.conductor_results:
         conds.append({
             "conductor_id": c.name,
-            "potential_v": None if c.potential_v is None else float(c.potential_v),
-            "net_charge_c": None if c.net_charge_c is None else float(c.net_charge_c),
-            "inner_surface_charge_c": (
-                None if c.inner_surface_charge_c is None else float(c.inner_surface_charge_c)
+            "potential_v": _safe_finite_float(c.potential_v, f"{c.name}.potential_v", limits),
+            "net_charge_c": _safe_finite_float(c.net_charge_c, f"{c.name}.net_charge_c", limits),
+            "inner_surface_charge_c": _safe_finite_float(
+                c.inner_surface_charge_c, f"{c.name}.inner_surface_charge_c", limits
             ),
-            "outer_surface_charge_c": (
-                None if c.outer_surface_charge_c is None else float(c.outer_surface_charge_c)
+            "outer_surface_charge_c": _safe_finite_float(
+                c.outer_surface_charge_c, f"{c.name}.outer_surface_charge_c", limits
             ),
         })
     name = type(result).__name__
@@ -912,7 +997,10 @@ def _summarize_field_solution(result: Any) -> dict[str, Any]:
 def _finite_float_strict(value: Any, label: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise UnsupportedProblem(f"{label} must be a finite real number")
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise UnsupportedProblem(f"{label} outside binary64 range") from exc
     if not isfinite(out):
         raise UnsupportedProblem(f"{label} must be finite")
     return out
@@ -936,7 +1024,12 @@ def _summarize_dipole_observation(result: dict[str, Any]) -> dict[str, Any]:
     limits: list[str] = ["Static configuration; no elapsed time or conductor back-reaction."]
     net_force = None if result["net_force_n"] is None else _finite_vec3_strict(result["net_force_n"], "net_force_n")
     torque = None if result["torque_n_m"] is None else _finite_vec3_strict(result["torque_n_m"], "torque_n_m")
-    if net_force is None or torque is None:
+    if (net_force is None) != (torque is None):
+        raise UnsupportedProblem(
+            "inconsistent conductor_sim.dipole_observation.v1: net_force_n and torque_n_m "
+            "must either both be None or both be finite 3-vectors"
+        )
+    if net_force is None:
         limits.append("Endpoint electric field unavailable (singular surface/source point); net_force_n and torque_n_m are None.")
     obs = {
         "dipole_moment_c_m": _finite_vec3_strict(result["dipole_moment_c_m"], "dipole_moment_c_m"),
@@ -1028,7 +1121,11 @@ def render_html_report(
     profile_samples: int | None = None,
     samples_per_layer: int | None = None,
 ) -> str:
-    """Render a standalone offline HTML+SVG report for a supported composable solution or transition."""
+    """Render a standalone offline HTML report for a supported composable solution or transition.
+
+    Uses interactive Canvas/HTML for spherical slices and JS-off HTML+SVG for planar stacks
+    and capacitive networks.
+    """
     if title is not None:
         if not isinstance(title, str):
             raise TypeError("title must be a string or None")
@@ -1131,7 +1228,7 @@ def export_html_report(
     profile_samples: int | None = None,
     samples_per_layer: int | None = None,
 ) -> Path:
-    """Render and write a standalone offline HTML+SVG report to disk (UTF-8)."""
+    """Render and write a standalone offline HTML report to disk (UTF-8)."""
     if not isinstance(path, (str, Path)):
         raise TypeError("path must be a str or Path")
     html = render_html_report(

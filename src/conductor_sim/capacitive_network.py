@@ -341,8 +341,10 @@ class CapacitiveNetworkSolution:
     _node_charges_exact: Mapping[str, Fraction] = field(repr=False)
     _cap_charges_exact: Mapping[str, Fraction] = field(repr=False)
     _block_charges_exact: Mapping[str, tuple[Fraction, ...]] = field(repr=False)
+    _initial_energy_exact: Fraction | None = field(repr=False)
     _final_energy_exact: Fraction = field(repr=False)
     _total_supply_work_exact: Fraction = field(repr=False)
+    _dissipated_energy_exact: Fraction | None = field(repr=False)
 
     def capacitor_result(self, branch_id: str) -> CapacitorBranchResult:
         for res in self.capacitor_results:
@@ -1056,12 +1058,17 @@ def _solve_network_core(
     )
 
     if has_raw_node_q and initial_energy_override is None:
+        init_u_exact: Fraction | None = None
         init_u_f = None
+        dissipated_exact: Fraction | None = None
         dissipated_f = None
     elif reversible:
+        init_u_exact = initial_energy_exact
         init_u_f = _representable(initial_energy_exact, "initial field energy")
+        dissipated_exact = None
         dissipated_f = None
     else:
+        init_u_exact = initial_energy_exact
         init_u_f = _representable(initial_energy_exact, "initial field energy")
         dissipated_exact = total_work_exact - (final_energy_exact - initial_energy_exact)
         dissipated_f = _representable(dissipated_exact, "dissipated energy")
@@ -1089,8 +1096,10 @@ def _solve_network_core(
         _node_charges_exact=MappingProxyType(node_q_exact),
         _cap_charges_exact=MappingProxyType(cap_charges_exact),
         _block_charges_exact=MappingProxyType(block_charges_exact),
+        _initial_energy_exact=init_u_exact,
         _final_energy_exact=final_energy_exact,
         _total_supply_work_exact=total_work_exact,
+        _dissipated_energy_exact=dissipated_exact,
     )
 
 
