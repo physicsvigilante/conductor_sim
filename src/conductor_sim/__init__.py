@@ -312,6 +312,7 @@ from .visualization import SliceSpec
 from .parameter_sweep import (
     ParameterExtremum,
     ParameterRoot,
+    ParameterSignChange,
     ParameterSweepResult,
     ParameterSweepSample,
     render_parameter_sweep_html,
@@ -346,7 +347,7 @@ __all__ += [
     "sample_capacitive_network_view", "render_capacitive_network_html", "write_capacitive_network_html",
     "NamedSource", "RigidDipole", "DipoleModel", "observe_dipole",
     "DipoleMotionSpec", "DipoleMotionResult", "integrate_dipole_motion", "SliceSpec",
-    "ParameterSweepSample", "ParameterRoot", "ParameterExtremum", "ParameterSweepResult",
+    "ParameterSweepSample", "ParameterRoot", "ParameterSignChange", "ParameterExtremum", "ParameterSweepResult",
     "sweep_parameter", "render_parameter_sweep_html", "write_parameter_sweep_html",
     "OutsideDomain",
     "describe_capabilities", "find_capabilities", "llm_authoring_guide",

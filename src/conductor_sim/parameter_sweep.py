@@ -8,6 +8,7 @@ roots, extrema, or plotted polylines across refused or singular points.
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass
 from fractions import Fraction
@@ -22,6 +23,7 @@ from .solver import OutsideDomain, SingularField, UnsupportedProblem
 __all__ = [
     "ParameterSweepSample",
     "ParameterRoot",
+    "ParameterSignChange",
     "ParameterExtremum",
     "ParameterSweepResult",
     "sweep_parameter",
@@ -46,12 +48,29 @@ class ParameterSweepSample:
 
 @dataclass(frozen=True, slots=True)
 class ParameterRoot:
-    """One refined crossing ``f(parameter) == target`` strictly inside an admitted segment."""
+    """One certified crossing ``f(parameter) == target`` inside an admitted segment.
+
+    Either an exact hit (``residual == 0.0``, point bracket ``(p, p)``) or a 1-ULP
+    adjacent binary64 sign-change bracket whose immediate neighbors certify local continuity.
+    """
 
     parameter: float
     value: float
     residual: float
     bracket: tuple[float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class ParameterSignChange:
+    """One 1-ULP sign change across ``target`` not certified as a resolved continuous root.
+
+    Occurs at step discontinuities (e.g., field jumps across surface charge), unguarded
+    poles, or transitions steeper than IEEE-754 binary64 resolution.
+    """
+
+    bracket: tuple[float, float]
+    values: tuple[float, float]
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +85,7 @@ class ParameterExtremum:
 
 @dataclass(frozen=True, slots=True)
 class ParameterSweepResult:
-    """Immutable 1D parameter sweep with guard-preserving roots and extrema."""
+    """Immutable 1D parameter sweep with guard-preserving roots, unresolved crossings, and extrema."""
 
     parameter_name: str
     parameter_unit: str
@@ -80,6 +99,7 @@ class ParameterSweepResult:
     minimum: ParameterExtremum | None
     admitted_count: int
     refused_count: int
+    unresolved_sign_changes: tuple[ParameterSignChange, ...] = ()
 
 
 def _finite_real(value: Any, label: str) -> float:
@@ -155,18 +175,24 @@ def _refine_root(
     yb: float,
     target_f: Fraction,
     discovered_refusals: list[ParameterSweepSample],
-) -> ParameterRoot | None:
-    """Refine a bracketed sign change via bisection; abort cleanly if an interior probe refuses."""
+) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
+    """Refine a bracketed sign change via bisection.
+
+    Returns ``(ParameterRoot, None)`` for an exact hit or a binary64-resolved continuous
+    crossing, ``(None, ParameterSignChange)`` for a 1-ULP unresolved sign change (jump,
+    unguarded pole, or sub-ULP transition), and ``(None, None)`` if an interior refusal
+    aborts the bracket.
+    """
     lo, hi = a, b
     ylo, yhi = ya, yb
     slo = _sign_exact(ylo, target_f)
     shi = _sign_exact(yhi, target_f)
     if slo == 0:
-        return ParameterRoot(lo, ylo, 0.0, (lo, lo))
+        return ParameterRoot(lo, ylo, 0.0, (lo, lo)), None
     if shi == 0:
-        return ParameterRoot(hi, yhi, 0.0, (hi, hi))
+        return ParameterRoot(hi, yhi, 0.0, (hi, hi)), None
     if slo == shi:
-        return None
+        return None, None
 
     for _ in range(2200):
         mid = _midpoint(lo, hi)
@@ -176,11 +202,11 @@ def _refine_root(
         if probe.status != "ok" or probe.value is None:
             # Hidden singularity or domain boundary inside bracket: record refusal and abort root.
             discovered_refusals.append(probe)
-            return None
+            return None, None
         ymid = probe.value
         smid = _sign_exact(ymid, target_f)
         if smid == 0:
-            return ParameterRoot(mid, ymid, 0.0, (mid, mid))
+            return ParameterRoot(mid, ymid, 0.0, (mid, mid)), None
         if smid == slo:
             lo, ylo, slo = mid, ymid, smid
         else:
@@ -195,12 +221,17 @@ def _refine_root(
     max_orig = max(ra0, rb0)
     # 1. Reject poles (residual diverges beyond coarse bracket endpoints).
     if min_final > max_orig:
-        return None
+        return None, ParameterSignChange(
+            (lo, hi),
+            (ylo, yhi),
+            "divergent sign change (pole-like residual growth)",
+        )
 
-    # 2. Local continuity check across the immediate binary64 neighbors of the converged 1-ULP
-    # bracket [lo, hi]. At any smooth crossing, at least one bracket endpoint has a residual
-    # comparable to its own side's 1-ULP variation; at any symmetric or asymmetric jump
-    # discontinuity (flat or sloped), both sides' residuals vastly exceed their own 1-ULP steps.
+    # 2. Two-sided local continuity check across immediate binary64 neighbors of the
+    # converged 1-ULP bracket [lo, hi]. A resolved continuous crossing approaches target
+    # continuously on both sides relative to each side's own 1-ULP step; any step jump
+    # (even with a 1-ULP ramp on one side) or sub-ULP transition fails this check and is
+    # reported honestly as an unresolved sign change rather than a certified root.
     diff_left: Fraction | None = None
     lo_prev = nextafter(lo, float("-inf"))
     if a <= lo_prev < lo:
@@ -218,14 +249,19 @@ def _refine_root(
         else:
             discovered_refusals.append(p_right)
     if diff_left is not None and diff_right is not None:
-        if rlo > 32 * diff_left and rhi > 32 * diff_right:
-            return None
+        certified = (rlo <= 16 * diff_left) and (rhi <= 16 * diff_right)
     elif diff_left is not None:
-        if min_final > 32 * diff_left:
-            return None
+        certified = (rlo <= 16 * diff_left) and (rhi <= 16 * diff_left)
     elif diff_right is not None:
-        if min_final > 32 * diff_right:
-            return None
+        certified = (rlo <= 16 * diff_right) and (rhi <= 16 * diff_right)
+    else:
+        certified = False
+    if not certified:
+        return None, ParameterSignChange(
+            (lo, hi),
+            (ylo, yhi),
+            "unresolved 1-ULP sign change (step discontinuity or sub-ULP transition)",
+        )
 
     if rlo <= rhi:
         best_p, best_y = lo, ylo
@@ -236,10 +272,14 @@ def _refine_root(
     try:
         res_f = float(res_exact)
     except OverflowError:
-        return None
+        return None, ParameterSignChange((lo, hi), (ylo, yhi), "root residual outside binary64 range")
     if not isfinite(res_f):
-        return None
-    return ParameterRoot(best_p, best_y, res_f, (lo, hi))
+        return None, ParameterSignChange((lo, hi), (ylo, yhi), "non-finite root residual")
+    return ParameterRoot(best_p, best_y, res_f, (lo, hi)), None
+
+
+def _is_tiny_interval(lo: float, hi: float) -> bool:
+    return (Fraction(hi) - Fraction(lo)) <= 16 * Fraction(ulp(max(abs(lo), abs(hi))))
 
 
 def _refine_extremum(
@@ -273,6 +313,10 @@ def _refine_extremum(
                 discovered_refusals.append(s)
             cur = nextafter(cur, float("inf"))
 
+    if _is_tiny_interval(lo, hi):
+        _probe_tiny_interval(lo, hi)
+        return best_p, best_y
+
     c = _lerp(hi, lo, _INV_PHI)
     d = _lerp(lo, hi, _INV_PHI)
     if not (lo < c < d < hi):
@@ -299,10 +343,7 @@ def _refine_extremum(
     fc, fd = sc.value, sd.value
 
     for _ in range(128):
-        if not (lo < c < d < hi):
-            _probe_tiny_interval(lo, hi)
-            break
-        if (0.5 * hi - 0.5 * lo) <= 8.0 * ulp(max(abs(lo), abs(hi))):
+        if not (lo < c < d < hi) or _is_tiny_interval(lo, hi):
             _probe_tiny_interval(lo, hi)
             break
         if (fc >= fd) if maximize else (fc <= fd):
@@ -407,8 +448,10 @@ def sweep_parameter(
 
     # 1. Roots / threshold crossings within contiguous admitted segments
     roots_out: list[ParameterRoot] = []
+    unresolved_out: list[ParameterSignChange] = []
     if target_f is not None:
         seen_params: set[float] = set()
+        seen_unresolved: set[tuple[float, float]] = set()
         for seg in segments:
             for idx, s in enumerate(seg):
                 assert s.value is not None
@@ -422,7 +465,7 @@ def sweep_parameter(
                     s0 = _sign_exact(s.value, target_f)
                     s1 = _sign_exact(s_next.value, target_f)
                     if s0 != 0 and s1 != 0 and s0 != s1:
-                        refined = _refine_root(
+                        refined, unresolved = _refine_root(
                             evaluator,
                             s.parameter,
                             s.value,
@@ -434,7 +477,11 @@ def sweep_parameter(
                         if refined is not None and refined.parameter not in seen_params:
                             seen_params.add(refined.parameter)
                             roots_out.append(refined)
+                        elif unresolved is not None and unresolved.bracket not in seen_unresolved:
+                            seen_unresolved.add(unresolved.bracket)
+                            unresolved_out.append(unresolved)
         roots_out.sort(key=lambda r: r.parameter)
+        unresolved_out.sort(key=lambda u: u.bracket[0])
 
     # 2. Global maximum and minimum (refining interior peaks/troughs AND edge cells of each segment)
     maximum: ParameterExtremum | None = None
@@ -515,15 +562,53 @@ def sweep_parameter(
 
         best_max = max(max_cands, key=lambda item: item[1])
         best_min = min(min_cands, key=lambda item: item[1])
-        maximum = ParameterExtremum("maximum", best_max[0], best_max[1], best_max[2] and lo < best_max[0] < hi)
-        minimum = ParameterExtremum("minimum", best_min[0], best_min[1], best_min[2] and lo < best_min[0] < hi)
+    else:
+        best_max = None
+        best_min = None
 
-    # Merge any refusals discovered during root/extremum refinement into samples so
-    # refused_count and SVG polylines never hide or bridge across a discovered hole.
-    if discovered_refusals:
-        by_param: dict[float, ParameterSweepSample] = {s.parameter: s for s in samples}
-        for ref in discovered_refusals:
-            by_param.setdefault(ref.parameter, ref)
+    # Merge any refusals discovered during root/extremum refinement before classifying
+    # whether an extremum sits strictly inside an admitted neighborhood or against a refusal.
+    by_param: dict[float, ParameterSweepSample] = {s.parameter: s for s in samples}
+    for ref in discovered_refusals:
+        by_param.setdefault(ref.parameter, ref)
+
+    def _is_interior_extremum(p: float, in_orig_seg: bool) -> bool:
+        if not in_orig_seg or not (lo < p < hi):
+            return False
+        sorted_p = sorted(by_param)
+        idx_l = bisect_left(sorted_p, p) - 1
+        idx_r = bisect_right(sorted_p, p)
+        if idx_l < 0 or idx_r >= len(sorted_p):
+            return False
+        left_s = by_param[sorted_p[idx_l]]
+        if left_s.status != "ok":
+            p_prev = nextafter(p, float("-inf"))
+            if p_prev <= left_s.parameter:
+                return False
+            s_prev = _eval_sample(evaluator, p_prev)
+            if s_prev.status != "ok":
+                by_param.setdefault(s_prev.parameter, s_prev)
+                return False
+        right_s = by_param[sorted_p[idx_r]]
+        if right_s.status != "ok":
+            p_next = nextafter(p, float("inf"))
+            if p_next >= right_s.parameter:
+                return False
+            s_next = _eval_sample(evaluator, p_next)
+            if s_next.status != "ok":
+                by_param.setdefault(s_next.parameter, s_next)
+                return False
+        return True
+
+    if best_max is not None and best_min is not None:
+        maximum = ParameterExtremum(
+            "maximum", best_max[0], best_max[1], _is_interior_extremum(best_max[0], best_max[2])
+        )
+        minimum = ParameterExtremum(
+            "minimum", best_min[0], best_min[1], _is_interior_extremum(best_min[0], best_min[2])
+        )
+
+    if len(by_param) != len(samples):
         samples = tuple(by_param[p] for p in sorted(by_param))
         admitted_count = sum(1 for s in samples if s.status == "ok")
         refused_count = len(samples) - admitted_count
@@ -541,6 +626,7 @@ def sweep_parameter(
         minimum=minimum,
         admitted_count=admitted_count,
         refused_count=refused_count,
+        unresolved_sign_changes=tuple(unresolved_out),
     )
 
 
@@ -755,7 +841,15 @@ def render_parameter_sweep_html(
             f"({'interior' if result.minimum.interior else 'boundary'})</div>"
         )
     if result.target is not None:
-        cards.append(f"<div><strong>Target:</strong> {_fmt_num(result.target)} ({len(result.roots)} root(s))</div>")
+        unres_note = (
+            f", {len(result.unresolved_sign_changes)} unresolved sign change(s)"
+            if result.unresolved_sign_changes
+            else ""
+        )
+        cards.append(
+            f"<div><strong>Target:</strong> {_fmt_num(result.target)} "
+            f"({len(result.roots)} certified root(s){unres_note})</div>"
+        )
 
     roots_html = ""
     if result.roots:
@@ -765,10 +859,25 @@ def render_parameter_sweep_html(
             for r in result.roots
         )
         roots_html = (
-            "<h2>Refined Roots / Crossings</h2>"
+            "<h2>Certified Roots / Crossings</h2>"
             f"<table><thead><tr><th>{escape(result.parameter_name + p_unit_sfx)}</th>"
             f"<th>{escape(result.observable_name + o_unit_sfx)}</th><th>Residual</th></tr></thead>"
             f"<tbody>{r_rows}</tbody></table>"
+        )
+
+    unresolved_html = ""
+    if result.unresolved_sign_changes:
+        u_rows = "".join(
+            f"<tr><td>[{escape(repr(u.bracket[0]))}, {escape(repr(u.bracket[1]))}]</td>"
+            f"<td>[{escape(_fmt_num(u.values[0]))}, {escape(_fmt_num(u.values[1]))}]</td>"
+            f"<td>{escape(u.reason)}</td></tr>"
+            for u in result.unresolved_sign_changes
+        )
+        unresolved_html = (
+            "<h2>Unresolved Sign Changes</h2>"
+            f"<table><thead><tr><th>1-ULP Bracket ({escape(result.parameter_name + p_unit_sfx)})</th>"
+            f"<th>Endpoint Values ({escape(result.observable_name + o_unit_sfx)})</th>"
+            f"<th>Reason</th></tr></thead><tbody>{u_rows}</tbody></table>"
         )
 
     s_rows = "".join(
@@ -803,6 +912,10 @@ def render_parameter_sweep_html(
             {"parameter": r.parameter, "value": r.value, "residual": r.residual, "bracket": list(r.bracket)}
             for r in result.roots
         ],
+        "unresolved_sign_changes": [
+            {"bracket": list(u.bracket), "values": list(u.values), "reason": u.reason}
+            for u in result.unresolved_sign_changes
+        ],
     }
 
     return (
@@ -819,6 +932,7 @@ def render_parameter_sweep_html(
         f"<div class=\"cards\">{''.join(cards)}</div>"
         f"{''.join(svg_parts)}"
         f"{roots_html}"
+        f"{unresolved_html}"
         f"<h2>Samples ({len(result.samples)})</h2>"
         f"<table><thead><tr><th>{escape(x_label)}</th><th>{escape(result.observable_name + o_unit_sfx)}</th>"
         "<th>Status</th><th>Note</th></tr></thead>"

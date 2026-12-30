@@ -336,12 +336,12 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "solve_entrypoints": ["sweep_parameter"],
         "transition_entrypoints": [],
         "supported_observables": [
-            "samples", "roots", "maximum", "minimum", "admitted_count", "refused_count",
+            "samples", "roots", "unresolved_sign_changes", "maximum", "minimum", "admitted_count", "refused_count",
         ],
         "report_supported": True,
         "hard_limits": [
             "1D scalar parameter sweeps only; never bridges roots, extrema, or plotted polylines across refused or singular points.",
-            "Hidden singularities inside a refinement bracket abort that root cleanly rather than fabricating a crossing.",
+            "Hidden singularities inside a refinement bracket abort that root cleanly; unresolved 1-ULP sign changes (step discontinuities, unguarded poles, or sub-ULP transitions) are reported in unresolved_sign_changes rather than promoted to certified roots.",
         ],
         "supersedes_legacy": [],
     },
@@ -1177,6 +1177,12 @@ def _summarize_parameter_sweep(result: ParameterSweepResult) -> dict[str, Any]:
             f"{result.refused_count} of {len(result.samples)} samples were explicitly refused; "
             "roots, extrema, and plotted curves never bridge across refused points."
         )
+    if result.unresolved_sign_changes:
+        limits.append(
+            f"{len(result.unresolved_sign_changes)} sign change(s) remained unresolved at binary64 "
+            "precision (step discontinuity, unguarded pole, or sub-ULP transition) and were not "
+            "promoted to certified roots."
+        )
     obs = {
         "parameter_name": result.parameter_name,
         "parameter_unit": result.parameter_unit,
@@ -1205,12 +1211,21 @@ def _summarize_parameter_sweep(result: ParameterSweepResult) -> dict[str, Any]:
             }
             for r in result.roots
         ],
+        "unresolved_sign_changes": [
+            {
+                "bracket": [float(u.bracket[0]), float(u.bracket[1])],
+                "values": [float(u.values[0]), float(u.values[1])],
+                "reason": u.reason,
+            }
+            for u in result.unresolved_sign_changes
+        ],
     }
     invariants = {
         "sample_count": len(result.samples),
         "admitted_count": result.admitted_count,
         "refused_count": result.refused_count,
         "root_count": len(result.roots),
+        "unresolved_sign_change_count": len(result.unresolved_sign_changes),
     }
     return _base_summary("parameter_sweep", result, obs, invariants, limits)
 

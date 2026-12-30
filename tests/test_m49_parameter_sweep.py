@@ -300,11 +300,22 @@ def test_m49_sol_v2_reproducers():
     assert res_sub_jump.roots == ()
 
     u1 = ulp(1.0)
-    res_tanh = sweep_parameter(
+    # Sub-ULP transition (saturates to +1.0 in a single binary64 step) is reported honestly
+    # as an unresolved 1-ULP sign change rather than falsely certified or silently dropped.
+    res_tanh_subulp = sweep_parameter(
         lambda x: tanh(10.0 * ((x - 1.0) / u1 - 1e-9)), (1.0, 2.0), num_samples=3, target=0.0
     )
-    assert len(res_tanh.roots) == 1
-    assert res_tanh.roots[0].parameter == 1.0
+    assert res_tanh_subulp.roots == ()
+    assert len(res_tanh_subulp.unresolved_sign_changes) == 1
+    assert res_tanh_subulp.unresolved_sign_changes[0].bracket == (1.0, 1.0 + u1)
+
+    # A genuinely binary64-resolved steep tanh crossing (10-ULP width) IS certified as a root.
+    res_tanh_resolved = sweep_parameter(
+        lambda x: tanh(0.1 * ((x - 1.5) / u1 - 0.5)), (1.0, 2.0), num_samples=3, target=0.0
+    )
+    assert len(res_tanh_resolved.roots) == 1
+    assert res_tanh_resolved.unresolved_sign_changes == ()
+    assert res_tanh_resolved.roots[0].bracket == (1.5, 1.5 + u1)
 
     # P2 #3: returned root bracket never spans a known refusal
     hole_p = 0.19098300562505255
@@ -339,6 +350,7 @@ def test_m49_sol_v2_reproducers():
     assert res_second_ref.maximum is not None
     assert isclose(res_second_ref.maximum.parameter, c1, abs_tol=1e-15)
     assert res_second_ref.maximum.value == 0.0
+    assert res_second_ref.maximum.interior is True
     assert res_second_ref.refused_count >= 1
 
     res_first_ref = sweep_parameter(
@@ -349,4 +361,68 @@ def test_m49_sol_v2_reproducers():
     assert res_first_ref.maximum is not None
     assert isclose(res_first_ref.maximum.parameter, d1, abs_tol=1e-15)
     assert res_first_ref.maximum.value == 0.0
+    assert res_first_ref.maximum.interior is True
     assert res_first_ref.refused_count >= 1
+
+
+def test_m49_sol_v3_reproducers():
+    from math import tanh, ulp
+
+    # P2 #1: jump with a 1-ULP ramp on only one side is NOT a certified root;
+    # it is recorded honestly in unresolved_sign_changes.
+    u375 = ulp(0.375)
+    res_one_sided_ramp = sweep_parameter(
+        lambda x: -1.0 if x < 0.375 else 1.0 + min(1.0, (x - 0.375) / u375),
+        (0.0, 1.0),
+        num_samples=3,
+        target=0.0,
+    )
+    assert res_one_sided_ramp.roots == ()
+    assert len(res_one_sided_ramp.unresolved_sign_changes) == 1
+
+    # P2 #2: sub-ULP tanh crossing bit-for-bit identical on float64 to a sloped jump is NOT
+    # falsely certified as a resolved root and NOT silently dropped: its exact 1-ULP bracket
+    # is preserved in unresolved_sign_changes, summary JSON, and HTML report.
+    u1 = ulp(1.0)
+    res_subulp = sweep_parameter(
+        lambda x: tanh(100.0 * ((x - 1.0) / u1 - 0.25)) + 100.0 * (x - 1.0),
+        (1.0, 2.0),
+        num_samples=3,
+        target=0.0,
+    )
+    assert res_subulp.roots == ()
+    assert len(res_subulp.unresolved_sign_changes) == 1
+    assert res_subulp.unresolved_sign_changes[0].bracket == (1.0, 1.0 + u1)
+    s_subulp = summarize_result(res_subulp)
+    assert s_subulp["invariants"]["unresolved_sign_change_count"] == 1
+    json.dumps(s_subulp, allow_nan=False)
+    html_subulp = render_parameter_sweep_html(res_subulp)
+    assert "Unresolved Sign Changes" in html_subulp
+
+    # P2 #3: tiny-interval scan runs before initial golden refusal so k=1 max is found when k=2 refuses
+    def _tiny_hole_k2(x: float) -> float:
+        k = round((x - 1.0) / u1)
+        if k == 2:
+            raise OutsideDomain("hole at k=2")
+        return -float((k - 1) ** 2)
+
+    res_k2 = sweep_parameter(_tiny_hole_k2, (1.0, 1.0 + 10.0 * u1), num_samples=3)
+    assert res_k2.maximum is not None
+    assert res_k2.maximum.parameter == 1.0 + u1
+    assert res_k2.maximum.value == 0.0
+    assert res_k2.maximum.interior is False
+    assert res_k2.refused_count >= 1
+
+    # P2 #4: extremum isolated by adjacent refusals at k=1 and k=3 is NOT marked interior
+    def _isolated_k2(x: float) -> float:
+        k = round((x - 1.0) / u1)
+        if k in (1, 3):
+            raise OutsideDomain(f"hole at k={k}")
+        return -float((k - 2) ** 2)
+
+    res_iso = sweep_parameter(_isolated_k2, (1.0, 1.0 + 12.0 * u1), num_samples=3)
+    assert res_iso.maximum is not None
+    assert res_iso.maximum.parameter == 1.0 + 2.0 * u1
+    assert res_iso.maximum.value == 0.0
+    assert res_iso.maximum.interior is False
+    assert res_iso.refused_count >= 2
