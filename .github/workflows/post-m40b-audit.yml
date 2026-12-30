@@ -35,6 +35,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Install exact candidate
         run: python -m pip install -e ".[test]"
       - name: Pin source, tree and unchanged source documents

@@ -20,6 +20,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   authentic-geometry-sigma:
     name: genuine M40a physical atlas and separate real+Kelvin checker (Python ${{ matrix.python-version }})
@@ -34,6 +37,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Install real physics and tests
         run: |
           set -euo pipefail
@@ -73,11 +78,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Install source and Chromium
         run: |
           set -euo pipefail
           python -m pip install -e ".[test]" "playwright==1.57.0"
-          python -m playwright install chromium
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-1.57.0
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install chromium
       - name: Record HEAD TREE and unchanged JEE source PDFs
         run: |
           set -euo pipefail

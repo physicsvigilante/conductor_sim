@@ -12,7 +12,7 @@ authors = [{name = "conductor_sim contributors"}]
 dependencies = []
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+test = ["pytest>=8", "pytest-xdist>=3"]
 
 [project.scripts]
 conductor-sim = "conductor_sim.__main__:main"

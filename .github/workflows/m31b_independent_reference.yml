@@ -11,6 +11,9 @@ on:
       - "examples/m31b_rod_reference.py"
       - ".github/workflows/m31b_independent_reference.yml"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   independent-m31b-transfer:
     runs-on: ubuntu-latest
@@ -22,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Show exact source commit
         run: git rev-parse HEAD
       - name: Install production package and independently written numeric reference requirements
