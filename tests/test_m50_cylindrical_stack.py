@@ -1587,3 +1587,20 @@ class TestSolV4RegressionProbes:
         assert tuple(c.net_charge_c for c in cb_fwd.conductor_results) == (-5 * u, -5 * u)
         assert cb_fwd.conductor_result("b").inner_sigma_c_per_m2 == -u
         assert cb_fwd.conductor_results == cb_rev.conductor_results
+
+        # v14 P2: rounding cell for non-exact integer charge centers on float(q), never crosses to next cell
+        q_int = (1 << 54) + 2
+        int_groups = (
+            ConductorGroup(("a",), FixedNetCharge(q_int)),
+            ConductorGroup(("b",), FixedNetCharge(-q_int)),
+        )
+        for order in (int_groups, int_groups[::-1]):
+            with pytest.raises(UnsupportedProblem, match="gap field"):
+                solve_planar_stack(
+                    PlanarStackProblem(
+                        ("a", "b"), (0.0, 2.0), 3 * 2.0**564, order,
+                        d_left_c_per_m2=0.0, d_right_c_per_m2=0.0,
+                        permittivity_f_per_m=(((1 << 53) + 1) // 3) * 2.0**512,
+                        voltage_reference=PlanarVoltageReference("b"),
+                    )
+                )

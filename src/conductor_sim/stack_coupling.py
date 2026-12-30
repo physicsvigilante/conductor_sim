@@ -464,10 +464,11 @@ def _solve_coupling(
                             cell_ivs[idx] = (_ZERO, _ZERO, False, False)
                             continue
                         qf = float(q)
+                        qf_frac = Fraction(qf)
                         prev_f = nextafter(qf, float("-inf"))
                         next_f = nextafter(qf, float("inf"))
-                        cell_lo = -max_f64_edge if not isfinite(prev_f) else (q + Fraction(prev_f)) / 2
-                        cell_hi = max_f64_edge if not isfinite(next_f) else (q + Fraction(next_f)) / 2
+                        cell_lo = -max_f64_edge if not isfinite(prev_f) else (qf_frac + Fraction(prev_f)) / 2
+                        cell_hi = max_f64_edge if not isfinite(next_f) else (qf_frac + Fraction(next_f)) / 2
                         l_open = (not _is_finite_f64(cell_lo)) or (float(cell_lo) != qf)
                         h_open = (not _is_finite_f64(cell_hi)) or (float(cell_hi) != qf)
                         cell_ivs[idx] = (cell_lo, cell_hi, l_open, h_open)
