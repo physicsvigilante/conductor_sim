@@ -928,6 +928,65 @@ def test_m47_sol_v2_reproducers():
     with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
         solve_planar_stack(b_span.problem)
 
+    # 1g. Sol v6: (-M - 2**969, M + 2**969) has no binary64 gauge and refuses cleanly at network solve;
+    # and (B+1, B+4+3t/(32+t), B+7) avoids midpoint underflow and yields exact 0.0 J self-transition.
+    pl2_super = PlanarStackProblem(
+        ("A", "B"),
+        (0.0, 4.0),
+        float(2**-1070),
+        (ConductorGroup(("A",), Grounded()), ConductorGroup(("B",), Grounded())),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    with pytest.raises(UnsupportedProblem, match="binary64"):
+        solve_capacitive_network(
+            CapacitiveNetworkProblem(
+                blocks=(CoupledStackBlock("SUPER", pl2_super, {"A": "na", "B": "nb"}),),
+                sources=(
+                    VoltageSource("V_hi1", "nh", "gnd", big_m),
+                    VoltageSource("V_hi2", "nb", "nh", step),
+                    VoltageSource("V_lo1", "gnd", "nl", big_m),
+                    VoltageSource("V_lo2", "nl", "na", step),
+                ),
+                ground_nodes=("gnd",),
+            )
+        )
+
+    b_base = float(2**54)
+    tiny_t = float(2**-1074)
+    pl3_sub = PlanarStackProblem(
+        ("L", "M", "H"),
+        (0.0, 1.0, 3.0),
+        1.0,
+        tuple(ConductorGroup((pid,), Grounded()) for pid in ("L", "M", "H")),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    sol_sub_mid = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            capacitors=(
+                CapacitorBranch("C_lo", "nL", "nM", 15.0),
+                CapacitorBranch("C_hi1", "nH", "nM", 15.5),
+                CapacitorBranch("C_hi2", "nH", "nM", tiny_t),
+            ),
+            blocks=(CoupledStackBlock("SUB", pl3_sub, {"L": "nL", "M": "nM", "H": "nH"}),),
+            sources=(
+                VoltageSource("V0", "nb", "gnd", b_base),
+                VoltageSource("VL", "nL", "nb", 1.0),
+                VoltageSource("VH", "nH", "nb", 7.0),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_sub_mid = sol_sub_mid.stack_results["SUB"]
+    qs_sub_mid = quasistatic_stack_transition(b_sub_mid, b_sub_mid.problem)
+    assert qs_sub_mid.external_work_j == 0.0
+    assert qs_sub_mid.delta_field_energy_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b_sub_mid.problem)
+
     # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
     p_sub = CapacitiveNetworkProblem(
         capacitors=(

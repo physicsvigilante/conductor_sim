@@ -914,6 +914,50 @@ def _solve_network_core(
             return FixedNetCharge(qf)
         return Floating()
 
+    def _choose_planar_reference(v_blk: tuple[Fraction, ...], v0_float: float) -> float:
+        """Pick a binary64 gauge on plate 0 so every shifted plate potential is representable."""
+        v0 = v_blk[0]
+        v_mid = (min(v_blk) + max(v_blk)) / 2
+        ref_mid_exact = v0 - v_mid
+        candidates: list[float] = [0.0]
+        try:
+            ref_mid = float(ref_mid_exact)
+        except OverflowError:
+            ref_mid = None
+        if ref_mid is not None:
+            candidates.extend((
+                ref_mid,
+                nextafter(ref_mid, 0.0),
+                nextafter(ref_mid, float("inf")),
+                nextafter(ref_mid, float("-inf")),
+            ))
+            for delta in (1.0, -1.0):
+                shifted_mid = ref_mid + delta
+                if abs(shifted_mid) <= sys.float_info.max:
+                    candidates.append(shifted_mid)
+        candidates.append(v0_float)
+
+        seen: set[float] = set()
+        for cand in candidates:
+            if cand in seen or abs(cand) > sys.float_info.max:
+                continue
+            seen.add(cand)
+            cand_f = Fraction(cand)
+            ok = True
+            for ve in v_blk:
+                shifted = ve - v0 + cand_f
+                try:
+                    sf = float(shifted)
+                except OverflowError:
+                    ok = False
+                    break
+                if sf == 0.0 and shifted != _ZERO:
+                    ok = False
+                    break
+            if ok:
+                return cand
+        raise UnsupportedProblem("planar stack voltage span outside the binary64 reference range")
+
     stack_results: dict[str, PlanarStackSolution | SphericalStackSolution] = {}
     block_charges_exact: dict[str, tuple[Fraction, ...]] = {}
     for block in problem.blocks:
@@ -930,14 +974,10 @@ def _solve_network_core(
             )
             has_fixed_v = any(type(g.constraint) is FixedPotential for g in solved_groups)
             if not has_fixed_v:
-                # No plate has a lossless binary64 potential: center the transition gauge around
-                # the voltage midpoint so shifted plate potentials never overflow binary64, and
-                # mark plate 0 Floating so standalone re-solve refuses rather than shifting potentials.
-                v_mid = (min(v_blk) + max(v_blk)) / 2
-                ref_exact = v_blk[0] - v_mid
-                ref_f = float(ref_exact)
-                if abs(Fraction(ref_f)) > abs(ref_exact):
-                    ref_f = nextafter(ref_f, 0.0)
+                # No plate has a lossless binary64 potential: choose a binary64 gauge on plate 0
+                # whose shifted potentials stay representable (no overflow or nonzero underflow),
+                # and mark plate 0 Floating so standalone re-solve refuses rather than shifting potentials.
+                ref_f = _choose_planar_reference(v_blk, v_floats[0])
                 solved_groups = (
                     ConductorGroup((stack.plate_ids[0],), Floating()),
                     *solved_groups[1:],
