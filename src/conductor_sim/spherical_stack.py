@@ -430,7 +430,10 @@ class SphericalStackSolution:
 
 
 def _solve_spherical_stack(
-    problem: SphericalStackProblem, initial_charges: tuple[Fraction, ...] | None = None,
+    problem: SphericalStackProblem,
+    initial_charges: tuple[Fraction, ...] | None = None,
+    *,
+    fixed_voltages: tuple[Fraction, ...] | None = None,
 ) -> SphericalStackSolution:
     conductors = problem.conductors
     center = problem.center_m
@@ -499,7 +502,11 @@ def _solve_spherical_stack(
 
     coupling = _Coupling(tuple(gaps), _Gap(ext_elastance, exterior_offset),
                          -sum(cavity_sites.values(), _ZERO))
-    state = _solve_coupling(coupling, problem.conductor_ids, problem.groups, initial_charges=initial_charges)
+    if fixed_voltages is not None:
+        left_f, right_f = coupling.face_charges(fixed_voltages)
+        state = _State(coupling, fixed_voltages, left_f, right_f, tuple(a + b for a, b in zip(left_f, right_f)))
+    else:
+        state = _solve_coupling(coupling, problem.conductor_ids, problem.groups, initial_charges=initial_charges)
     results = tuple(ConductorResult(name, _representable(v, "conductor potential"),
                                     _representable(q, "conductor charge"),
                                     _representable(a, "inner-face charge"),
