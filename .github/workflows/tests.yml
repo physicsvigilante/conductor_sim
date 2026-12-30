@@ -37,3 +37,7 @@ jobs:
       - run: python examples/force_energy_explorer.py --steps 3 --resolution 9 --image-order 12 --line-steps 12 --output output/m13b-explorer.html
       - run: python examples/force_energy_explorer.py --case cavity-grounded --steps 3 --resolution 11 --line-steps 18 --output output/m15-cavity-grounded.html
       - run: python examples/force_energy_explorer.py --case cavity-nested --steps 3 --resolution 11 --line-steps 18 --output output/m15-cavity-nested.html
+      - run: python -m conductor_sim guide
+      - run: python -m conductor_sim capabilities --json
+      - run: python examples/capacitive_network_switching.py --out output/m47
+      - run: python examples/llm_golden_path_workflow.py --output-dir output/m48

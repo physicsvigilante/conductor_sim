@@ -386,6 +386,7 @@ class SphericalSigmaSolution:
 
 
 def solve_spherical_sigma(model: SphericalSigmaModel) -> SphericalSigmaSolution:
+    """Solve exact inner and outer pointwise induced surface densities for spherical cavities."""
     if type(model) is not SphericalSigmaModel:
         raise TypeError("requires actual SphericalSigmaModel")
     a, g, ledger = _validated(model.gauss_assembly, model.geometry)

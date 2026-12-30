@@ -401,6 +401,7 @@ class SphericalConductorSolution:
     _voltage: _RootSum = field(repr=False, compare=False)
     _relative_voltage: _RootSum = field(repr=False, compare=False)
     _outer_charge: _RootSum = field(repr=False, compare=False)
+    _net_charge: _RootSum = field(repr=False, compare=False)
 
     @property
     def conductor_results(self) -> tuple[ConductorResult, ...]:
@@ -683,5 +684,5 @@ def solve_spherical_conductor(problem: SphericalConductorProblem) -> SphericalCo
         MappingProxyType(regions),
         _representable(inner_total, "aggregate inner-face charge"),
         inverse_k, MappingProxyType(kernels), field_vector, background_center,
-        voltage, relative_voltage, outer_charge,
+        voltage, relative_voltage, outer_charge, net_charge,
     )

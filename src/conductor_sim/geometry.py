@@ -160,6 +160,7 @@ class CylinderSideBoundary:
 
 
 def contains_metal(shape, point: Vector3) -> bool:
+    """Return True if a 3D point lies on or inside the conducting metal region of ``shape``."""
     if isinstance(shape, ConductingPlane):
         rn = _plane_raw_normal(shape.normal)
         fast = _fast_plane_distance(point, shape.point_m, shape.normal, rn)
@@ -177,6 +178,7 @@ def contains_metal(shape, point: Vector3) -> bool:
 
 
 def physical_boundaries(shape):
+    """Return the geometric boundary primitives describing the metal surfaces of ``shape``."""
     if isinstance(shape,ConductingPlane):
         return (PlaneBoundary(shape.point_m, shape.normal, raw_normal=shape._raw_normal),)
     if isinstance(shape,(SphericalShell,SolidSphere)):
