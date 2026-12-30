@@ -568,19 +568,35 @@ def _validate_cylindrical_state_record(state: object) -> None:
         _require_finite_num(lf.get("r_inner_m"), "gap_layer.r_inner_m")
         _require_finite_num(lf.get("r_outer_m"), "gap_layer.r_outer_m", positive=True)
         _require_finite_num(lf.get("relative_permittivity"), "gap_layer.relative_permittivity", positive=True)
+        max_field = _require_finite_num(lf.get("max_field_magnitude_v_per_m"), "gap_layer.max_field_magnitude_v_per_m")
+        if max_field < 0.0:
+            raise ValueError("gap_layer.max_field_magnitude_v_per_m must be >= 0")
         if "exceeds_breakdown" not in lf or not isinstance(lf["exceeds_breakdown"], bool):
             raise ValueError("gap_layer.exceeds_breakdown must be an explicit bool")
+        exceeds = lf["exceeds_breakdown"]
         bd_field = lf.get("breakdown_field_v_per_m")
         bd_margin = lf.get("breakdown_margin_v_per_m")
         if bd_field is None:
-            if bd_margin is not None or lf["exceeds_breakdown"]:
+            if bd_margin is not None or exceeds:
                 raise ValueError("unrated gap_layer cannot have a breakdown margin or exceeds_breakdown=True")
         else:
-            _require_finite_num(bd_field, "gap_layer.breakdown_field_v_per_m", positive=True)
+            bd_val = _require_finite_num(bd_field, "gap_layer.breakdown_field_v_per_m", positive=True)
             margin_val = _require_finite_num(bd_margin, "gap_layer.breakdown_margin_v_per_m")
-            if (margin_val < 0.0) != lf["exceeds_breakdown"]:
+            if (margin_val < 0.0) != exceeds:
                 raise ValueError("gap_layer.exceeds_breakdown is inconsistent with breakdown_margin_v_per_m")
-        if lf["exceeds_breakdown"]:
+            if max_field > bd_val and not exceeds:
+                raise ValueError("gap_layer.max_field_magnitude_v_per_m exceeds breakdown_field_v_per_m while exceeds_breakdown is False")
+            if max_field < bd_val and exceeds:
+                raise ValueError("gap_layer.max_field_magnitude_v_per_m is below breakdown_field_v_per_m while exceeds_breakdown is True")
+            margin_tol = 2 * max(
+                Fraction(ulp(max_field)),
+                Fraction(ulp(bd_val)),
+                Fraction(ulp(abs(margin_val))),
+                Fraction(ulp(0.0)),
+            )
+            if abs(Fraction(margin_val) - (Fraction(bd_val) - Fraction(max_field))) > margin_tol:
+                raise ValueError("gap_layer.breakdown_margin_v_per_m is inconsistent with breakdown_field_v_per_m - max_field_magnitude_v_per_m")
+        if exceeds:
             expected_violations.append(f"gap{g_idx}:layer{l_idx}")
     if "breakdown_violations" in state:
         bvs = state["breakdown_violations"]

@@ -218,12 +218,24 @@ def _solve_coupling(
                         )
                     except OverflowError:
                         max_abs = float("inf")
-                    if not (
+                    residual = total - required_total
+                    abs_res = abs(residual)
+                    within_ulp_tol = (
                         initial_charges is None
                         and max_abs > 0.0
                         and isfinite(max_abs)
-                        and abs(total - required_total) <= Fraction((len(targets) + 1) * ulp(max_abs))
-                    ):
+                        and abs_res <= Fraction((len(targets) + 1) * ulp(max_abs))
+                        and abs_res <= Fraction(max_abs) * Fraction(len(targets) + 1, 1 << 51)
+                    )
+                    large_groups = (
+                        sorted(
+                            (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
+                            key=lambda idx: abs(targets[idx]),
+                            reverse=True,
+                        )
+                        if within_ulp_tol else []
+                    )
+                    if not (within_ulp_tol and large_groups):
                         if required_total == _ZERO:
                             raise UnsupportedProblem(
                                 f"zero {stack_label} exterior displacement requires neutral total charge"
@@ -234,42 +246,28 @@ def _solve_coupling(
                         )
                     # Absorb the tiny rounding residual only into a group whose magnitude is
                     # overwhelmingly larger than the residual (never polluting zero-charge or
-                    # tiny-charge conductors), preferring the largest exact-binary64 candidate
+                    # tiny-charge conductors), preferring the largest finite exact-binary64 candidate
                     # so binary64 face-charge sums also balance to 0.0.
-                    residual = total - required_total
-                    abs_res = abs(residual)
-                    large_groups = sorted(
-                        (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
-                        key=lambda idx: abs(targets[idx]),
-                        reverse=True,
+                    def _is_finite_f64(val: Fraction) -> bool:
+                        try:
+                            f = float(val)
+                            return isfinite(f) and (f != 0.0 or val == _ZERO)
+                        except OverflowError:
+                            return False
+
+                    def _is_exact_f64(val: Fraction) -> bool:
+                        try:
+                            return Fraction(float(val)) == val
+                        except OverflowError:
+                            return False
+
+                    finite_picks = [idx for idx in large_groups if _is_finite_f64(targets[idx] - residual)]
+                    pool = finite_picks if finite_picks else large_groups
+                    pick = next(
+                        (idx for idx in pool if _is_exact_f64(targets[idx] - residual)),
+                        pool[0],
                     )
-                    if not large_groups:
-                        large_groups = sorted(
-                            (idx for idx, q in targets.items() if q != _ZERO),
-                            key=lambda idx: abs(targets[idx]),
-                            reverse=True,
-                        )
-                    if large_groups:
-                        def _is_finite_f64(val: Fraction) -> bool:
-                            try:
-                                f = float(val)
-                                return isfinite(f) and (f != 0.0 or val == _ZERO)
-                            except OverflowError:
-                                return False
-
-                        def _is_exact_f64(val: Fraction) -> bool:
-                            try:
-                                return Fraction(float(val)) == val
-                            except OverflowError:
-                                return False
-
-                        finite_picks = [idx for idx in large_groups if _is_finite_f64(targets[idx] - residual)]
-                        pool = finite_picks if finite_picks else large_groups
-                        pick = next(
-                            (idx for idx in pool if _is_exact_f64(targets[idx] - residual)),
-                            pool[0],
-                        )
-                        targets[pick] -= residual
+                    targets[pick] -= residual
             ref_id = (
                 reference.plate_id if type(reference) is PlanarVoltageReference
                 else (reference.conductor_id if type(reference) is CylindricalVoltageReference else None)

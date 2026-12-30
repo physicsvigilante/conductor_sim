@@ -1063,3 +1063,39 @@ class TestSolV3RegressionProbes:
             )
             with pytest.raises(UnsupportedProblem):
                 max_safe_terminal_voltage_v(net, "A", "B")
+
+
+class TestSolV4RegressionProbes:
+    def test_report_rejects_tampered_breakdown_rating_below_displayed_peak(self):
+        from copy import deepcopy
+
+        # v4 P2 #1: lowering breakdown_field_v_per_m below max_field_magnitude_v_per_m must be rejected
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            1.0,
+            (ConductorGroup(("a",), FixedPotential(10.0)), ConductorGroup(("b",), Grounded())),
+            breakdown_field_v_per_m=100.0,
+        )
+        rec = sample_cylindrical_stack_view(stack)
+        tampered = deepcopy(rec)
+        tampered["states"][0]["gap_layers"][0]["breakdown_field_v_per_m"] = 1.0
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(tampered)
+
+    def test_subnormal_same_sign_charges_are_refused_as_non_neutral(self):
+        from math import ulp
+
+        # v4 P2 #2: two strictly positive subnormal charges (u, 2*u) must be refused, never sign-flipped
+        u = ulp(0.0)
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 0.1), ConcentricConductor("b", 0.2, 0.2)),
+            0.1,
+            (
+                ConductorGroup(("a",), FixedNetCharge(u)),
+                ConductorGroup(("b",), FixedNetCharge(2.0 * u)),
+            ),
+            permittivity_f_per_m=1.0,
+            voltage_reference=CylindricalVoltageReference("b", 0.0),
+        )
+        with pytest.raises(UnsupportedProblem):
+            solve_cylindrical_stack(stack)
