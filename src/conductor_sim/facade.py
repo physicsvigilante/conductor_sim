@@ -55,7 +55,9 @@ from .motion_1d import Motion1DResult, Motion1DSpec, integrate_motion_1d
 from .motion_2d import Motion2DResult, Motion2DSpec, integrate_motion_2d
 from .multi_image import MultiImageShellBackend, MultiImageShellSolution
 from .nested_shells import NestedShellBackend, NestedShellSolution
+from .observables import ForceEnergyResult
 from .parallel_plates import ParallelPlateBackend, ParallelPlateSolution
+from .parameter_sweep import ParameterSweepResult, render_parameter_sweep_html
 from .planar_stack import PlanarStackProblem, PlanarStackSolution, solve_planar_stack
 from .prescribed_motion import (
     TestChargeMotionResult,
@@ -315,6 +317,31 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "hard_limits": [
             "Prescribed nonresponding static fields only (no conductor back-reaction or free 3D rigid-body motion).",
             "Rotational dynamics requires an explicit physical pivot_m and refuses M27a static ring/disc sources.",
+        ],
+        "supersedes_legacy": [],
+    },
+    {
+        "family_id": "parameter_sweep",
+        "title": "Certified 1D parameter sweeps, root/threshold finding, and extremum refinement",
+        "when_to_use": (
+            "Sweep any scalar observable f(p) across a finite parameter interval [lo, hi] to locate "
+            "threshold crossings / roots (e.g., E=0 neutral points, bridge balance, breakdown onset) "
+            "and interior/boundary extrema while preserving domain and singularity refusals."
+        ),
+        "keywords": [
+            "parameter sweep", "sweep", "extremum", "extrema", "maximum", "minimum",
+            "optimize", "optimization", "root", "threshold", "crossing", "neutral point",
+        ],
+        "problem_types": ["ParameterSweepResult"],
+        "solve_entrypoints": ["sweep_parameter"],
+        "transition_entrypoints": [],
+        "supported_observables": [
+            "samples", "roots", "maximum", "minimum", "admitted_count", "refused_count",
+        ],
+        "report_supported": True,
+        "hard_limits": [
+            "1D scalar parameter sweeps only; never bridges roots, extrema, or plotted polylines across refused or singular points.",
+            "Hidden singularities inside a refinement bracket abort that root cleanly rather than fabricating a crossing.",
         ],
         "supersedes_legacy": [],
     },
@@ -1062,6 +1089,96 @@ def _summarize_dipole_observation(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
+    limits: list[str] = [
+        f"Energy reference: {result.energy.reference}.",
+        "Grouped active sites only; canceled zero-charge sites are omitted.",
+    ]
+    charges = [
+        {
+            "charge_c": _safe_finite_float(c.source.charge_c, "charge_c", limits),
+            "position_m": [_safe_finite_float(x, "position_m", limits) for x in c.source.position_m],
+            "direct_force_n": [_safe_finite_float(x, "direct_force_n", limits) for x in c.direct_force_n],
+            "induced_force_n": [_safe_finite_float(x, "induced_force_n", limits) for x in c.induced_force_n],
+            "background_force_n": [_safe_finite_float(x, "background_force_n", limits) for x in c.background_force_n],
+            "conductor_force_n": [_safe_finite_float(x, "conductor_force_n", limits) for x in c.conductor_force_n],
+            "total_force_n": [_safe_finite_float(x, "total_force_n", limits) for x in c.total_force_n],
+        }
+        for c in result.charges
+    ]
+    obs = {
+        "method": result.method,
+        "image_order": result.image_order,
+        "charges": charges,
+        "energy": {
+            "direct_j": _safe_finite_float(result.energy.direct_j, "energy.direct_j", limits),
+            "induced_j": _safe_finite_float(result.energy.induced_j, "energy.induced_j", limits),
+            "background_j": _safe_finite_float(result.energy.background_j, "energy.background_j", limits),
+            "total_j": _safe_finite_float(result.energy.total_j, "energy.total_j", limits),
+            "reference": result.energy.reference,
+        },
+    }
+    invariants = {
+        "active_site_count": len(charges),
+        "total_energy_finite": obs["energy"]["total_j"] is not None,
+    }
+    method_low = result.method.lower()
+    if "plate" in method_low:
+        family = "parallel_plates"
+    elif "plane" in method_low:
+        family = "grounded_plane"
+    elif any(k in method_low for k in ("sphere", "shell", "cavity", "kelvin")):
+        family = "spherical_conductor"
+    else:
+        family = "force_energy"
+    return _base_summary(family, result, obs, invariants, limits)
+
+
+def _summarize_parameter_sweep(result: ParameterSweepResult) -> dict[str, Any]:
+    limits: list[str] = []
+    if result.refused_count > 0:
+        limits.append(
+            f"{result.refused_count} of {len(result.samples)} samples were explicitly refused; "
+            "roots, extrema, and plotted curves never bridge across refused points."
+        )
+    obs = {
+        "parameter_name": result.parameter_name,
+        "parameter_unit": result.parameter_unit,
+        "observable_name": result.observable_name,
+        "observable_unit": result.observable_unit,
+        "bounds": [float(result.bounds[0]), float(result.bounds[1])],
+        "target": None if result.target is None else float(result.target),
+        "admitted_count": result.admitted_count,
+        "refused_count": result.refused_count,
+        "maximum": None if result.maximum is None else {
+            "parameter": float(result.maximum.parameter),
+            "value": float(result.maximum.value),
+            "interior": bool(result.maximum.interior),
+        },
+        "minimum": None if result.minimum is None else {
+            "parameter": float(result.minimum.parameter),
+            "value": float(result.minimum.value),
+            "interior": bool(result.minimum.interior),
+        },
+        "roots": [
+            {
+                "parameter": float(r.parameter),
+                "value": float(r.value),
+                "residual": float(r.residual),
+                "bracket": [float(r.bracket[0]), float(r.bracket[1])],
+            }
+            for r in result.roots
+        ],
+    }
+    invariants = {
+        "sample_count": len(result.samples),
+        "admitted_count": result.admitted_count,
+        "refused_count": result.refused_count,
+        "root_count": len(result.roots),
+    }
+    return _base_summary("parameter_sweep", result, obs, invariants, limits)
+
+
 def summarize_result(result: Any) -> dict[str, Any]:
     """Convert any canonical solved state or transition into a JSON-serializable SI summary."""
     cls = type(result)
@@ -1083,11 +1200,15 @@ def summarize_result(result: Any) -> dict[str, Any]:
         return _summarize_motion(result)
     if cls is ConductingGravityEquilibrium:
         return _summarize_equilibrium(result)
+    if cls is ForceEnergyResult:
+        return _summarize_force_energy(result)
+    if cls is ParameterSweepResult:
+        return _summarize_parameter_sweep(result)
     if cls in _ANALYTICAL_FIELD_SOLUTION_TYPES:
         return _summarize_field_solution(result)
     raise UnsupportedProblem(
         f"summarize_result does not support {cls.__name__!r}; pass a canonical solution, "
-        "transition, motion, or equilibrium result"
+        "transition, force-energy, parameter-sweep, motion, or equilibrium result"
     )
 
 
@@ -1219,11 +1340,16 @@ def render_html_report(
         rec = sample_capacitive_network_view(result)
         return render_capacitive_network_html(rec, title=title or "Capacitive Network Report")
 
+    if cls is ParameterSweepResult:
+        _reject_unused_slice_options(cls.__name__, plane, resolution, line_steps, profile_samples)
+        _reject_unused_planar_options(cls.__name__, samples_per_layer)
+        return render_parameter_sweep_html(result, title=title)
+
     raise UnsupportedProblem(
         f"render_html_report does not support {cls.__name__!r}; supported types are "
         "SphericalConductorSolution, SphericalStackSolution, PlanarStackSolution, "
         "StackSwitchResult, QuasistaticTransitionResult, CapacitiveNetworkSolution, "
-        "NetworkSwitchResult, and NetworkQuasistaticResult"
+        "NetworkSwitchResult, NetworkQuasistaticResult, and ParameterSweepResult"
     )
 
 

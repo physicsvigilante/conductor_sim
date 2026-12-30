@@ -53,6 +53,7 @@ See the [LLM golden-path authoring guide](docs/llm_authoring_guide.md), the full
 | **Prescribed nonresponding sources** | `PrescribedField` + point, uniform, sphere, shell, 3D ring, disk-axis, rod providers | Superposed $V/\mathbf{E}$ over shared valid domains |
 | **1D/2D particle dynamics, gravity & equilibria** ([M45](docs/m45_gravity_responding_conductors.md)) | `Motion1DSpec`, `Motion2DSpec`, `TestChargeMotionSpec`, `UniformGravity`, `find_1d_equilibria`, `solve_model` | Guarded real-time trajectories, separated electric/gravity ledgers, 1D equilibrium stability & small-oscillation $\omega$ |
 | **Rigid electric dipole** | `RigidDipole`, `DipoleModel`, `DipoleMotionSpec`, `observe_dipole`, `integrate_dipole_motion`, `solve_model` | Exact finite-pair $U/\mathbf{F}/\boldsymbol{\tau}$ and fixed-axis angular dynamics in prescribed static fields |
+| **1D parameter sweeps, roots & extrema** | `sweep_parameter`, `ParameterSweepResult`, `summarize_result`, `export_html_report` | Guard-preserving threshold/root refinement (rejecting poles & jump discontinuities), interior extrema, JS-off HTML+SVG curve report |
 
 ## Run example reports
 

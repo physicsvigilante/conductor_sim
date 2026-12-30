@@ -69,7 +69,7 @@ def test_describe_capabilities_schema_and_immutability():
     caps1 = describe_capabilities()
     assert caps1["schema"] == "conductor_sim.capabilities.v1"
     assert caps1["units"] == "SI"
-    assert len(caps1["families"]) == 9
+    assert len(caps1["families"]) == 10
     assert len(caps1["explicitly_unsupported"]) >= 5
     # Must serialize strictly with no NaN/Inf
     encoded = json.dumps(caps1, allow_nan=False)
@@ -691,6 +691,7 @@ def test_m48_sol_v1_reproducers(tmp_path: Path):
         "prescribed_field": (cs.PrescribedField,),
         "particle_motion_and_gravity": (Motion1DResult, Motion2DResult, TestChargeMotionResult),
         "rigid_dipole": (DipoleMotionResult,),
+        "parameter_sweep": (cs.ParameterSweepResult,),
     }
     for fam in describe_capabilities()["families"]:
         fid = fam["family_id"]
