@@ -373,6 +373,7 @@ def _solve_coupling(
         Callable[[], tuple[tuple[tuple[Fraction, Fraction], ...], tuple[tuple[Fraction, Fraction], ...]]]
         | None
     ) = None,
+    force_rounding_cell_lp: bool = False,
 ) -> _State:
     """Collapse wired vertices and solve the charge equations on free groups."""
     group_at, members = _group_layout(ids, groups)
@@ -397,6 +398,8 @@ def _solve_coupling(
 
     if coupling.exterior is None:
         if prescribed:
+            if force_rounding_cell_lp:
+                raise UnsupportedProblem("rounding-cell LP retry requires charge-constrained groups")
             if reference is not None:
                 raise UnsupportedProblem(f"a prescribed terminal already sets the {stack_label} voltage reference")
         else:
@@ -405,48 +408,18 @@ def _solve_coupling(
                 _ZERO,
             )
             total = sum(targets.values(), _ZERO)
-            if total != required_total:
+            if total != required_total or (force_rounding_cell_lp and initial_charges is None):
                 # Also accept neutral charge sets whose authored decimal spelling
                 # sums to the required total (for example 1e-9, 2e-9, -3e-9) or whose
                 # binary64 SI products sum to the required total within input rounding.
                 decimal_targets = (
                     {i: Fraction(str(groups[i].constraint.charge_c)) for i in targets}
-                    if initial_charges is None else None
+                    if (initial_charges is None and not force_rounding_cell_lp and total != required_total)
+                    else None
                 )
                 if decimal_targets is not None and sum(decimal_targets.values(), _ZERO) == required_total:
                     targets = decimal_targets
                 else:
-                    try:
-                        max_abs = max(
-                            (abs(float(q)) for q in (*targets.values(), required_total)),
-                            default=0.0,
-                        )
-                    except OverflowError:
-                        max_abs = float("inf")
-                    residual = total - required_total
-                    abs_res = abs(residual)
-                    within_ulp_tol = (
-                        initial_charges is None
-                        and max_abs > 0.0
-                        and isfinite(max_abs)
-                        and abs_res <= Fraction((len(targets) + 1) * ulp(max_abs))
-                        and abs_res <= Fraction(max_abs) * Fraction(len(targets) + 1, 1 << 51)
-                    )
-                    # Also accept when authored conductor charges sum identically to the nearest
-                    # representable binary64 float of a non-zero exact cavity balance (including
-                    # subnormal axial-charge products such as 7*ulp(0) * 1.125 -> 8*ulp(0)).
-                    try:
-                        req_f = float(required_total)
-                        exact_rounded_cavity_balance = (
-                            initial_charges is None
-                            and required_total != _ZERO
-                            and isfinite(req_f)
-                            and req_f != 0.0
-                            and total == Fraction(req_f)
-                        )
-                    except OverflowError:
-                        exact_rounded_cavity_balance = False
-
                     def _is_finite_f64(val: Fraction) -> bool:
                         try:
                             f = float(val)
@@ -459,6 +432,61 @@ def _solve_coupling(
                             return Fraction(float(val)) == val
                         except OverflowError:
                             return False
+
+                    try:
+                        max_abs = max(
+                            (abs(float(q)) for q in (*targets.values(), required_total)),
+                            default=0.0,
+                        )
+                    except OverflowError:
+                        max_abs = float("inf")
+                    residual = total - required_total
+                    abs_res = abs(residual)
+                    within_ulp_tol = (
+                        initial_charges is None
+                        and not force_rounding_cell_lp
+                        and max_abs > 0.0
+                        and isfinite(max_abs)
+                        and abs_res <= Fraction((len(targets) + 1) * ulp(max_abs))
+                        and abs_res <= Fraction(max_abs) * Fraction(len(targets) + 1, 1 << 51)
+                    )
+
+                    max_f64 = Fraction(sys.float_info.max)
+                    max_f64_edge = max_f64 + Fraction(ulp(sys.float_info.max)) / 2
+                    half_u = Fraction(ulp(0.0)) / 2
+
+                    # Canonical group order by smallest radial conductor index (100% group-order-invariant)
+                    canon_groups = sorted(targets.keys(), key=lambda g_idx: min(members[g_idx]))
+                    cell_ivs: dict[int, tuple[Fraction, Fraction, bool, bool]] = {}
+                    for idx in canon_groups:
+                        q = targets[idx]
+                        if q == _ZERO:
+                            cell_ivs[idx] = (_ZERO, _ZERO, False, False)
+                            continue
+                        qf = float(q)
+                        prev_f = nextafter(qf, float("-inf"))
+                        next_f = nextafter(qf, float("inf"))
+                        cell_lo = -max_f64_edge if not isfinite(prev_f) else (q + Fraction(prev_f)) / 2
+                        cell_hi = max_f64_edge if not isfinite(next_f) else (q + Fraction(next_f)) / 2
+                        l_open = (not _is_finite_f64(cell_lo)) or (float(cell_lo) != qf)
+                        h_open = (not _is_finite_f64(cell_hi)) or (float(cell_hi) != qf)
+                        cell_ivs[idx] = (cell_lo, cell_hi, l_open, h_open)
+
+                    sum_lo_cells = sum((cell_ivs[idx][0] for idx in canon_groups), _ZERO)
+                    sum_hi_cells = sum((cell_ivs[idx][1] for idx in canon_groups), _ZERO)
+                    any_lo_open_cells = any(cell_ivs[idx][2] for idx in canon_groups)
+                    any_hi_open_cells = any(cell_ivs[idx][3] for idx in canon_groups)
+                    in_rounding_cells = (
+                        (required_total > sum_lo_cells if any_lo_open_cells else required_total >= sum_lo_cells)
+                        and (required_total < sum_hi_cells if any_hi_open_cells else required_total <= sum_hi_cells)
+                    )
+                    # Accept any exact nonzero cavity balance (or exact-total representability
+                    # retry) that lies inside the sum of authored binary64 rounding cells.
+                    exact_rounded_cavity_balance = (
+                        initial_charges is None
+                        and in_rounding_cells
+                        and (required_total != _ZERO or force_rounding_cell_lp)
+                    )
 
                     ref_id_opt = (
                         reference.plate_id if type(reference) is PlanarVoltageReference
@@ -477,26 +505,6 @@ def _solve_coupling(
                                 f"a charge-constrained {stack_label} stack requires a voltage reference on a {member_word}"
                             )
                         assert ref_id_opt is not None and reference is not None
-                        max_f64 = Fraction(sys.float_info.max)
-                        max_f64_edge = max_f64 + Fraction(ulp(sys.float_info.max)) / 2
-                        half_u = Fraction(ulp(0.0)) / 2
-
-                        # Canonical group order by smallest radial conductor index (100% group-order-invariant)
-                        canon_groups = sorted(targets.keys(), key=lambda g_idx: min(members[g_idx]))
-                        cell_ivs: dict[int, tuple[Fraction, Fraction, bool, bool]] = {}
-                        for idx in canon_groups:
-                            q = targets[idx]
-                            if q == _ZERO:
-                                cell_ivs[idx] = (_ZERO, _ZERO, False, False)
-                                continue
-                            qf = float(q)
-                            prev_f = nextafter(qf, float("-inf"))
-                            next_f = nextafter(qf, float("inf"))
-                            cell_lo = -max_f64_edge if not isfinite(prev_f) else (q + Fraction(prev_f)) / 2
-                            cell_hi = max_f64_edge if not isfinite(next_f) else (q + Fraction(next_f)) / 2
-                            l_open = (not _is_finite_f64(cell_lo)) or (float(cell_lo) != qf)
-                            h_open = (not _is_finite_f64(cell_hi)) or (float(cell_hi) != qf)
-                            cell_ivs[idx] = (cell_lo, cell_hi, l_open, h_open)
 
                         # Build exact affine map from group charges (excluding gauge group) to (V_s, G_g, Q_s)
                         gauge_grp = group_at[ids.index(ref_id_opt)]

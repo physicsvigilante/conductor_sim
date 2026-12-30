@@ -767,7 +767,27 @@ def _solve_cylindrical_stack(
         conserved_fixed_groups=conserved_fixed_groups,
         representability_bounds=_build_representability_bounds if initial_charges is None else None,
     )
-    return _assemble_solution(state)
+    try:
+        return _assemble_solution(state)
+    except UnsupportedProblem as exc:
+        if initial_charges is not None:
+            raise
+        try:
+            state_lp = _solve_coupling(
+                coupling,
+                problem.conductor_ids,
+                problem.groups,
+                reference=problem.voltage_reference,
+                initial_charges=None,
+                reference_type=CylindricalVoltageReference,
+                stack_label="cylindrical",
+                conserved_fixed_groups=conserved_fixed_groups,
+                representability_bounds=_build_representability_bounds,
+                force_rounding_cell_lp=True,
+            )
+            return _assemble_solution(state_lp)
+        except UnsupportedProblem:
+            raise exc from None
 
 
 def solve_cylindrical_stack(problem: CylindricalStackProblem) -> CylindricalStackSolution:

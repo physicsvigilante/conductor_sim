@@ -1505,3 +1505,85 @@ class TestSolV4RegressionProbes:
         )
         assert sol_dec.conductor_result("c").net_charge_c == 0.0
         assert sol_dec.gap_enclosed_charges_c[1] == 0.0
+
+    def test_v13_planar_layer_field_absorption_and_cylindrical_lp_admission_gates(self):
+        from math import fsum, ulp
+        from conductor_sim import PlanarStackProblem, PlanarVoltageReference, solve_planar_stack
+
+        u = ulp(0.0)
+        # v13 P2 #1: layered planar stack candidate selection respects layer-field overflow bounds
+        d = 2.0 ** -20
+        area = 2.0 ** -988
+        a_val = float.fromhex("0x1.37876f1206634p-1")
+        p_groups = (
+            ConductorGroup(("a",), FixedNetCharge(a_val)),
+            ConductorGroup(("b",), FixedNetCharge(-ulp(a_val))),
+            ConductorGroup(("c",), FixedNetCharge(-a_val)),
+        )
+        p_layers = ((DielectricLayer(d, 2.0),), (DielectricLayer(d, 1.0),))
+        p_fwd = solve_planar_stack(
+            PlanarStackProblem(
+                ("a", "b", "c"), (0.0, d, 2.0 * d), area, p_groups,
+                d_left_c_per_m2=0.0, d_right_c_per_m2=0.0,
+                gap_layers=p_layers,
+                voltage_reference=PlanarVoltageReference("c", 0.0),
+            )
+        )
+        p_rev = solve_planar_stack(
+            PlanarStackProblem(
+                ("a", "b", "c"), (0.0, d, 2.0 * d), area, p_groups[::-1],
+                d_left_c_per_m2=0.0, d_right_c_per_m2=0.0,
+                gap_layers=p_layers,
+                voltage_reference=PlanarVoltageReference("c", 0.0),
+            )
+        )
+        assert fsum(r.net_charge_c for r in p_fwd.plate_results) == 0.0
+        assert p_fwd.plate_results == p_rev.plate_results
+        assert p_fwd.gap_layer_fields == p_rev.gap_layer_fields
+
+        # v13 P2 #2a: LP admits any nonzero cavity balance inside sum of rounding cells ((-6u, -6u), L=1.875, 6u)
+        shells_a = (ConcentricConductor("a", 0.01, 0.02), ConcentricConductor("b", 0.03, 0.04))
+        groups_a = (
+            ConductorGroup(("a",), FixedNetCharge(-6 * u)),
+            ConductorGroup(("b",), FixedNetCharge(-6 * u)),
+        )
+        ca_fwd = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells_a, 1.875, groups_a, permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=6 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        ca_rev = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells_a, 1.875, groups_a[::-1], permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=6 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        assert tuple(c.net_charge_c for c in ca_fwd.conductor_results) == (-6 * u, -6 * u)
+        assert ca_fwd.conductor_results == ca_rev.conductor_results
+
+        # v13 P2 #2b: exact-total stack retries inside rounding cells when exact authored point underflows sigma
+        shells_b = (ConcentricConductor("a", 0.5, 1.0), ConcentricConductor("b", 1.3, 2.0))
+        groups_b = (
+            ConductorGroup(("a",), FixedNetCharge(-5 * u)),
+            ConductorGroup(("b",), FixedNetCharge(-5 * u)),
+        )
+        cb_fwd = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells_b, 1.25, groups_b, permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=8 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        cb_rev = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells_b, 1.25, groups_b[::-1], permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=8 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        assert tuple(c.net_charge_c for c in cb_fwd.conductor_results) == (-5 * u, -5 * u)
+        assert cb_fwd.conductor_result("b").inner_sigma_c_per_m2 == -u
+        assert cb_fwd.conductor_results == cb_rev.conductor_results
