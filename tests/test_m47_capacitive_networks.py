@@ -987,6 +987,43 @@ def test_m47_sol_v2_reproducers():
     with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
         solve_planar_stack(b_sub_mid.problem)
 
+    # 1h. Sol v7: valid binary64 reference only on a later plate (R = 1 + 2**-54) works in any plate order
+    step970 = float(2**970)
+    for order in (("P", "L", "H", "R"), ("R", "H", "L", "P")):
+        pl4_order = PlanarStackProblem(
+            order,
+            (0.0, 4.0, 8.0, 12.0),
+            float(2**-1070),
+            tuple(ConductorGroup((pid,), Grounded()) for pid in order),
+            d_left_c_per_m2=0.0,
+            d_right_c_per_m2=0.0,
+            permittivity_f_per_m=1.0,
+        )
+        sol_ord = solve_capacitive_network(
+            CapacitiveNetworkProblem(
+                blocks=(CoupledStackBlock("ORD", pl4_order, {"P": "nP", "L": "nL", "H": "nH", "R": "nR"}),),
+                sources=(
+                    VoltageSource("VP1", "np0", "gnd", b_base),
+                    VoltageSource("VP2", "nP", "np0", 2.0),
+                    VoltageSource("VL1", "gnd", "nl0", step970),
+                    VoltageSource("VL2", "nl1", "nl0", 1.0),
+                    VoltageSource("VL3", "nl1", "nL", big_m),
+                    VoltageSource("VH1", "nh0", "gnd", step970),
+                    VoltageSource("VH2", "nh0", "nh1", 1.0),
+                    VoltageSource("VH3", "nH", "nh1", big_m),
+                    VoltageSource("VR1", "nr0", "gnd", 1.0),
+                    VoltageSource("VR2", "nR", "nr0", float(2**-54)),
+                ),
+                ground_nodes=("gnd",),
+            )
+        )
+        b_ord = sol_ord.stack_results["ORD"]
+        qs_ord = quasistatic_stack_transition(b_ord, b_ord.problem)
+        assert qs_ord.external_work_j == 0.0
+        assert qs_ord.delta_field_energy_j == 0.0
+        with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+            solve_planar_stack(b_ord.problem)
+
     # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
     p_sub = CapacitiveNetworkProblem(
         capacitors=(

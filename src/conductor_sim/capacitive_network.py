@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from fractions import Fraction
-from math import nextafter, ulp
+from math import isfinite, nextafter, ulp
 import sys
 from types import MappingProxyType
 
@@ -914,48 +914,64 @@ def _solve_network_core(
             return FixedNetCharge(qf)
         return Floating()
 
-    def _choose_planar_reference(v_blk: tuple[Fraction, ...], v0_float: float) -> float:
-        """Pick a binary64 gauge on plate 0 so every shifted plate potential is representable."""
-        v0 = v_blk[0]
+    def _choose_planar_reference(
+        v_blk: tuple[Fraction, ...],
+        v_floats: tuple[float, ...],
+    ) -> tuple[int, float]:
+        """Pick a (plate_index, binary64 gauge) so every shifted plate potential is representable."""
         v_mid = (min(v_blk) + max(v_blk)) / 2
-        ref_mid_exact = v0 - v_mid
-        candidates: list[float] = [0.0]
-        try:
-            ref_mid = float(ref_mid_exact)
-        except OverflowError:
-            ref_mid = None
-        if ref_mid is not None:
-            candidates.extend((
-                ref_mid,
-                nextafter(ref_mid, 0.0),
-                nextafter(ref_mid, float("inf")),
-                nextafter(ref_mid, float("-inf")),
-            ))
-            for delta in (1.0, -1.0):
-                shifted_mid = ref_mid + delta
-                if abs(shifted_mid) <= sys.float_info.max:
-                    candidates.append(shifted_mid)
-        candidates.append(v0_float)
+        max_steps = 2 * len(v_blk) + 2
 
-        seen: set[float] = set()
-        for cand in candidates:
-            if cand in seen or abs(cand) > sys.float_info.max:
-                continue
-            seen.add(cand)
+        def _check_cand(vp: Fraction, cand: float) -> int:
+            """Return 0 if valid, +1 if positive overflow, -1 if negative overflow, 2 if underflow."""
             cand_f = Fraction(cand)
-            ok = True
+            has_underflow = False
             for ve in v_blk:
-                shifted = ve - v0 + cand_f
+                shifted = ve - vp + cand_f
                 try:
                     sf = float(shifted)
                 except OverflowError:
-                    ok = False
-                    break
+                    return 1 if shifted > _ZERO else -1
                 if sf == 0.0 and shifted != _ZERO:
-                    ok = False
-                    break
-            if ok:
-                return cand
+                    has_underflow = True
+            return 2 if has_underflow else 0
+
+        for p_idx, (vp, vp_float) in enumerate(zip(v_blk, v_floats)):
+            ref_mid_exact = vp - v_mid
+            try:
+                ref_mid: float | None = float(ref_mid_exact)
+            except OverflowError:
+                ref_mid = None
+
+            quick: list[float] = [0.0, vp_float]
+            if ref_mid is not None:
+                quick.insert(1, ref_mid)
+            seen: set[float] = set()
+            for cand in quick:
+                if cand in seen or not isfinite(cand):
+                    continue
+                seen.add(cand)
+                if _check_cand(vp, cand) == 0:
+                    return p_idx, cand
+
+            if ref_mid is not None:
+                # Each plate's closed underflow interval [-2^-1075, +2^-1075] blocks at most 2 binary64
+                # floats, so stepping up to 2*n + 2 ULPs outward from ref_mid in each direction is
+                # guaranteed to hit a valid binary64 gauge whenever one exists on this plate.
+                for target, stop_code in ((float("inf"), 1), (float("-inf"), -1)):
+                    cur = ref_mid
+                    for _ in range(max_steps):
+                        cur = nextafter(cur, target)
+                        if not isfinite(cur):
+                            break
+                        if cur in seen:
+                            continue
+                        seen.add(cur)
+                        status = _check_cand(vp, cur)
+                        if status == 0:
+                            return p_idx, cur
+                        if status == stop_code:
+                            break
         raise UnsupportedProblem("planar stack voltage span outside the binary64 reference range")
 
     stack_results: dict[str, PlanarStackSolution | SphericalStackSolution] = {}
@@ -974,15 +990,15 @@ def _solve_network_core(
             )
             has_fixed_v = any(type(g.constraint) is FixedPotential for g in solved_groups)
             if not has_fixed_v:
-                # No plate has a lossless binary64 potential: choose a binary64 gauge on plate 0
+                # No plate has a lossless binary64 potential: choose a (plate, binary64 gauge)
                 # whose shifted potentials stay representable (no overflow or nonzero underflow),
-                # and mark plate 0 Floating so standalone re-solve refuses rather than shifting potentials.
-                ref_f = _choose_planar_reference(v_blk, v_floats[0])
-                solved_groups = (
-                    ConductorGroup((stack.plate_ids[0],), Floating()),
-                    *solved_groups[1:],
+                # and mark that plate Floating so standalone re-solve refuses rather than shifting potentials.
+                ref_idx, ref_f = _choose_planar_reference(v_blk, v_floats)
+                solved_groups = tuple(
+                    ConductorGroup((stack.plate_ids[i],), Floating()) if i == ref_idx else g
+                    for i, g in enumerate(solved_groups)
                 )
-                v_ref = PlanarVoltageReference(stack.plate_ids[0], ref_f)
+                v_ref = PlanarVoltageReference(stack.plate_ids[ref_idx], ref_f)
             else:
                 v_ref = None
             solved_stack = replace(
