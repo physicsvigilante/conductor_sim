@@ -230,7 +230,13 @@ def test_06_concentric_three_shell_dielectric_earthing_switch():
     )
     s_tr = summarize_result(tr)
     assert s_tr["invariants"]["dissipated_heat_nonnegative"] is True
-    assert s_tr["invariants"]["energy_dissipated_j"] > 0.0
+    # Independent analytical spherical-capacitance check:
+    # Inner gap elastance unchanged; earthing mid discharges the outer vacuum gap (r=0.09..0.14 m)
+    # completely: Q_heat = 0.5 * Q^2 / C_outer = Q^2 / (8*pi*eps0) * (1/0.09 - 1/0.14)
+    q_inner = 4e-9
+    expected_heat = (q_inner**2 / (8.0 * pi * EPSILON_0)) * (1.0 / 0.09 - 1.0 / 0.14)
+    assert isclose(tr.energy_residual_j, expected_heat, rel_tol=1e-13)
+    assert isclose(s_tr["invariants"]["energy_dissipated_j"], expected_heat, rel_tol=1e-13)
     # Bound charge interfaces: 3 nonzero interfaces in inner 2-layer gap + 2 vacuum faces in outer gap
     assert len(before.dielectric_interfaces) == 5
     assert sum(1 for itf in before.dielectric_interfaces if abs(itf.total_bound_charge_c) > 0.0) == 3
@@ -267,9 +273,18 @@ def test_07_three_plate_dielectric_reversible_insertion_work():
     )
     qs = quasistatic_stack_transition(solve_model(base), after)
     s_qs = summarize_result(qs)
+    # Independent analytical capacitance check:
+    # Before: two vacuum gaps of d=0.01 m in parallel -> C_before = 2 * eps0 * A / 0.01
+    # After: gap 0 has series (0.005/2 + 0.005/5) => C0 = eps0*A / (0.005*(1/2+1/5)); gap 1 has C1 = 3*eps0*A/0.01
+    area, v = 0.04, 100.0
+    c_before = 2.0 * EPSILON_0 * area / 0.01
+    c_after = EPSILON_0 * area / (0.005 / 2.0 + 0.005 / 5.0) + 3.0 * EPSILON_0 * area / 0.01
+    expected_du = 0.5 * (c_after - c_before) * v * v
+    assert isclose(qs.delta_field_energy_j, expected_du, rel_tol=1e-13)
+    assert isclose(qs.supply_work_j + qs.external_work_j, qs.delta_field_energy_j, rel_tol=1e-14)
+    assert isclose(qs.supply_work_j, 2.0 * expected_du, rel_tol=1e-13)
+    assert isclose(qs.external_work_j, -expected_du, rel_tol=1e-13)
     assert s_qs["invariants"]["reversible_exact_zero_residual"] is True
-    assert isclose(qs.supply_work_j, 2.0 * qs.delta_field_energy_j, rel_tol=1e-13)
-    assert isclose(qs.external_work_j, -qs.delta_field_energy_j, rel_tol=1e-13)
 
 
 def test_08_wheatstone_bridge_balance_sweep_and_analytical_ceq():
@@ -355,6 +370,8 @@ def test_10_reversed_polarity_switching_heat_and_breakdown_limit():
             ground_nodes=("gnd",),
         )
     )
+    # Initial state exceeds C1's 25 V rating (30 V); after switching, common voltage is 0 V (safe).
+    assert before.breakdown_violations == ("C1",)
     sw = switch_capacitive_network(before, switches=(IdealSwitch("S", "a", "b", closed=True),))
     expected_heat = 0.5 * (c1 * c2 / (c1 + c2)) * (v1 + v2) ** 2
     assert isclose(sw.energy_dissipated_j, expected_heat, rel_tol=1e-14)
@@ -498,7 +515,8 @@ def test_15_parallel_plates_2d_parabolic_deflection_with_gravity():
     v_x0 = 0.5
     g_z = -9.8
     dur = 0.004
-    # E_z = -(V_top - 0) / d = -2500 V/m; a_z = q*E_z/m + g_z (plus tiny image correction ~ 1e-5 m/s^2)
+    # E_z = -(V_top - 0) / d = -2500 V/m; uniform field dominates (a_E = -2.5 m/s^2, g_z = -9.8 m/s^2),
+    # while image attraction grows to ~ -0.12 m/s^2 near the endpoint (still well within 1e-3 position check).
     p_pp = ElectrostaticProblem(
         charges=(PointCharge(q, (0.0, 0.0, 0.02)),),
         conductors=(
@@ -506,6 +524,8 @@ def test_15_parallel_plates_2d_parabolic_deflection_with_gravity():
             ConductingPlane((0.0, 0.0, d), (0.0, 0.0, -1.0), FixedPotential(v_top), "top"),
         ),
     )
+    fe_init = force_energy(solve_model(p_pp))
+    assert isclose(fe_init.charges[0].total_force_n[2], q * (-v_top / d), rel_tol=1e-12)
     res = solve_model(
         Motion2DSpec(
             problem=p_pp,

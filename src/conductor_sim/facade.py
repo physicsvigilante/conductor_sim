@@ -1094,6 +1094,17 @@ def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
         f"Energy reference: {result.energy.reference}.",
         "Grouped active sites only; canceled zero-charge sites are omitted.",
     ]
+
+    def _exact_vec_sum(vecs: tuple[tuple[float, ...], ...], label: str) -> list[float | None]:
+        return [
+            _safe_fraction_float(
+                sum((Fraction(v[i]) for v in vecs), Fraction()),
+                f"{label}[{i}]",
+                limits,
+            )
+            for i in range(3)
+        ]
+
     charges = [
         {
             "charge_c": _safe_finite_float(c.source.charge_c, "charge_c", limits),
@@ -1101,11 +1112,23 @@ def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
             "direct_force_n": [_safe_finite_float(x, "direct_force_n", limits) for x in c.direct_force_n],
             "induced_force_n": [_safe_finite_float(x, "induced_force_n", limits) for x in c.induced_force_n],
             "background_force_n": [_safe_finite_float(x, "background_force_n", limits) for x in c.background_force_n],
-            "conductor_force_n": [_safe_finite_float(x, "conductor_force_n", limits) for x in c.conductor_force_n],
-            "total_force_n": [_safe_finite_float(x, "total_force_n", limits) for x in c.total_force_n],
+            "conductor_force_n": _exact_vec_sum((c.induced_force_n, c.background_force_n), "conductor_force_n"),
+            "total_force_n": _exact_vec_sum(
+                (c.direct_force_n, c.induced_force_n, c.background_force_n), "total_force_n"
+            ),
         }
         for c in result.charges
     ]
+    if result.energy._total_override_j is not None:
+        total_j = _safe_finite_float(result.energy._total_override_j, "energy.total_j", limits)
+    else:
+        total_j = _safe_fraction_float(
+            Fraction(result.energy.direct_j)
+            + Fraction(result.energy.induced_j)
+            + Fraction(result.energy.background_j),
+            "energy.total_j",
+            limits,
+        )
     obs = {
         "method": result.method,
         "image_order": result.image_order,
@@ -1114,20 +1137,20 @@ def _summarize_force_energy(result: ForceEnergyResult) -> dict[str, Any]:
             "direct_j": _safe_finite_float(result.energy.direct_j, "energy.direct_j", limits),
             "induced_j": _safe_finite_float(result.energy.induced_j, "energy.induced_j", limits),
             "background_j": _safe_finite_float(result.energy.background_j, "energy.background_j", limits),
-            "total_j": _safe_finite_float(result.energy.total_j, "energy.total_j", limits),
+            "total_j": total_j,
             "reference": result.energy.reference,
         },
     }
     invariants = {
         "active_site_count": len(charges),
-        "total_energy_finite": obs["energy"]["total_j"] is not None,
+        "total_energy_finite": total_j is not None,
     }
-    method_low = result.method.lower()
-    if "plate" in method_low:
+    m_words = _words(result.method)
+    if "parallel" in m_words and "plate" in m_words:
         family = "parallel_plates"
-    elif "plane" in method_low:
+    elif "grounded" in m_words and "plane" in m_words:
         family = "grounded_plane"
-    elif any(k in method_low for k in ("sphere", "shell", "cavity", "kelvin")):
+    elif m_words & {"sphere", "shell", "cavity", "kelvin", "spherical"}:
         family = "spherical_conductor"
     else:
         family = "force_energy"

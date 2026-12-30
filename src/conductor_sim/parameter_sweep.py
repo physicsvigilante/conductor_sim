@@ -100,8 +100,8 @@ def _lerp(lo: float, hi: float, frac: float) -> float:
 
 
 def _midpoint(a: float, b: float) -> float:
-    """Overflow-safe midpoint of [a, b]."""
-    return 0.5 * a + 0.5 * b
+    """Exact rounded binary64 midpoint of [a, b] without overflow or subnormal underflow."""
+    return float((Fraction(a) + Fraction(b)) / 2)
 
 
 def _eval_sample(evaluator: Callable[[float], float], param: float) -> ParameterSweepSample:
@@ -154,6 +154,7 @@ def _refine_root(
     b: float,
     yb: float,
     target_f: Fraction,
+    discovered_refusals: list[ParameterSweepSample],
 ) -> ParameterRoot | None:
     """Refine a bracketed sign change via bisection; abort cleanly if an interior probe refuses."""
     lo, hi = a, b
@@ -167,15 +168,14 @@ def _refine_root(
     if slo == shi:
         return None
 
-    for _ in range(128):
+    for _ in range(2200):
         mid = _midpoint(lo, hi)
         if not (lo < mid < hi):
             break
-        if (0.5 * hi - 0.5 * lo) <= 2.0 * ulp(max(abs(lo), abs(hi))):
-            break
         probe = _eval_sample(evaluator, mid)
         if probe.status != "ok" or probe.value is None:
-            # Hidden singularity or domain boundary inside bracket: refuse to fabricate a root.
+            # Hidden singularity or domain boundary inside bracket: record refusal and abort root.
+            discovered_refusals.append(probe)
             return None
         ymid = probe.value
         smid = _sign_exact(ymid, target_f)
@@ -192,18 +192,15 @@ def _refine_root(
     rlo = abs(Fraction(ylo) - target_f)
     rhi = abs(Fraction(yhi) - target_f)
     min_final = min(rlo, rhi)
-    # Reject poles (residual diverges) and step discontinuities (residual fails to shrink
-    # even though the bracket narrowed by >100x).
-    if min_final > max(ra0, rb0):
+    max_final = max(rlo, rhi)
+    max_orig = max(ra0, rb0)
+    # Reject poles (residual diverges) and symmetric or asymmetric step discontinuities
+    # (at any continuous root, both one-sided residuals shrink toward zero as the bracket narrows).
+    if min_final > max_orig:
         return None
     orig_span = Fraction(b) - Fraction(a)
     final_span = Fraction(hi) - Fraction(lo)
-    if (
-        orig_span > 0
-        and final_span * 100 < orig_span
-        and min_final * 4 > min(ra0, rb0)
-        and min_final > Fraction(1, 10**6) * max(ra0, rb0)
-    ):
+    if orig_span > 0 and final_span * 100 < orig_span and max_final * 4 > max_orig:
         return None
 
     if rlo <= rhi:
@@ -229,15 +226,22 @@ def _refine_extremum(
     b: float,
     *,
     maximize: bool,
+    discovered_refusals: list[ParameterSweepSample],
 ) -> tuple[float, float]:
-    """Golden-section refinement inside [a, b], falling back safely if any probe refuses."""
+    """Golden-section refinement inside [a, b], recording any refusal encountered and falling back safely."""
     lo, hi = a, b
     best_p, best_y = p0, y0
     c = _lerp(hi, lo, _INV_PHI)
     d = _lerp(lo, hi, _INV_PHI)
+    if not (lo < c < d < hi):
+        return best_p, best_y
     sc = _eval_sample(evaluator, c)
+    if sc.status != "ok" or sc.value is None:
+        discovered_refusals.append(sc)
+        return best_p, best_y
     sd = _eval_sample(evaluator, d)
-    if sc.status != "ok" or sc.value is None or sd.status != "ok" or sd.value is None:
+    if sd.status != "ok" or sd.value is None:
+        discovered_refusals.append(sd)
         return best_p, best_y
     fc, fd = sc.value, sd.value
 
@@ -249,7 +253,7 @@ def _refine_extremum(
     if _better(fd, best_y):
         best_p, best_y = d, fd
 
-    for _ in range(96):
+    for _ in range(128):
         if not (lo < c < d < hi):
             break
         if (0.5 * hi - 0.5 * lo) <= 8.0 * ulp(max(abs(lo), abs(hi))):
@@ -262,6 +266,7 @@ def _refine_extremum(
                 break
             sc = _eval_sample(evaluator, c)
             if sc.status != "ok" or sc.value is None:
+                discovered_refusals.append(sc)
                 break
             fc = sc.value
             if _better(fc, best_y):
@@ -274,6 +279,7 @@ def _refine_extremum(
                 break
             sd = _eval_sample(evaluator, d)
             if sd.status != "ok" or sd.value is None:
+                discovered_refusals.append(sd)
                 break
             fd = sd.value
             if _better(fd, best_y):
@@ -348,6 +354,8 @@ def sweep_parameter(
     if cur:
         segments.append(cur)
 
+    discovered_refusals: list[ParameterSweepSample] = []
+
     # 1. Roots / threshold crossings within contiguous admitted segments
     roots_out: list[ParameterRoot] = []
     if target_f is not None:
@@ -366,20 +374,28 @@ def sweep_parameter(
                     s1 = _sign_exact(s_next.value, target_f)
                     if s0 != 0 and s1 != 0 and s0 != s1:
                         refined = _refine_root(
-                            evaluator, s.parameter, s.value, s_next.parameter, s_next.value, target_f
+                            evaluator,
+                            s.parameter,
+                            s.value,
+                            s_next.parameter,
+                            s_next.value,
+                            target_f,
+                            discovered_refusals,
                         )
                         if refined is not None and refined.parameter not in seen_params:
                             seen_params.add(refined.parameter)
                             roots_out.append(refined)
         roots_out.sort(key=lambda r: r.parameter)
 
-    # 2. Global maximum and minimum (refining interior local extrema within each segment)
+    # 2. Global maximum and minimum (refining interior peaks/troughs AND edge cells of each segment)
     maximum: ParameterExtremum | None = None
     minimum: ParameterExtremum | None = None
     if find_extrema and admitted_count > 0:
         max_cands: list[tuple[float, float, bool]] = []
         min_cands: list[tuple[float, float, bool]] = []
         for seg in segments:
+            seg_lo_p = seg[0].parameter
+            seg_hi_p = seg[-1].parameter
             for idx, s in enumerate(seg):
                 assert s.value is not None
                 is_int = 0 < idx < len(seg) - 1
@@ -393,21 +409,75 @@ def sweep_parameter(
                         s.value > prev_s.value or s.value > next_s.value
                     ):
                         rp, ry = _refine_extremum(
-                            evaluator, prev_s.parameter, s.parameter, s.value, next_s.parameter, maximize=True
+                            evaluator,
+                            prev_s.parameter,
+                            s.parameter,
+                            s.value,
+                            next_s.parameter,
+                            maximize=True,
+                            discovered_refusals=discovered_refusals,
                         )
-                        max_cands.append((rp, ry, True))
+                        max_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
                     if prev_s.value >= s.value <= next_s.value and (
                         s.value < prev_s.value or s.value < next_s.value
                     ):
                         rp, ry = _refine_extremum(
-                            evaluator, prev_s.parameter, s.parameter, s.value, next_s.parameter, maximize=False
+                            evaluator,
+                            prev_s.parameter,
+                            s.parameter,
+                            s.value,
+                            next_s.parameter,
+                            maximize=False,
+                            discovered_refusals=discovered_refusals,
                         )
-                        min_cands.append((rp, ry, True))
+                        min_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
+            # Also search the first and last cells of each segment so smooth interior extrema
+            # near a segment boundary (e.g., inside [seg[0], seg[1]]) are not missed.
+            if len(seg) >= 2:
+                s0, s1 = seg[0], seg[1]
+                assert s0.value is not None and s1.value is not None
+                if s0.value >= s1.value:
+                    rp, ry = _refine_extremum(
+                        evaluator, s0.parameter, s0.parameter, s0.value, s1.parameter,
+                        maximize=True, discovered_refusals=discovered_refusals,
+                    )
+                    max_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
+                if s0.value <= s1.value:
+                    rp, ry = _refine_extremum(
+                        evaluator, s0.parameter, s0.parameter, s0.value, s1.parameter,
+                        maximize=False, discovered_refusals=discovered_refusals,
+                    )
+                    min_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
+
+                sm2, sm1 = seg[-2], seg[-1]
+                assert sm2.value is not None and sm1.value is not None
+                if sm1.value >= sm2.value:
+                    rp, ry = _refine_extremum(
+                        evaluator, sm2.parameter, sm1.parameter, sm1.value, sm1.parameter,
+                        maximize=True, discovered_refusals=discovered_refusals,
+                    )
+                    max_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
+                if sm1.value <= sm2.value:
+                    rp, ry = _refine_extremum(
+                        evaluator, sm2.parameter, sm1.parameter, sm1.value, sm1.parameter,
+                        maximize=False, discovered_refusals=discovered_refusals,
+                    )
+                    min_cands.append((rp, ry, seg_lo_p < rp < seg_hi_p))
 
         best_max = max(max_cands, key=lambda item: item[1])
         best_min = min(min_cands, key=lambda item: item[1])
         maximum = ParameterExtremum("maximum", best_max[0], best_max[1], best_max[2] and lo < best_max[0] < hi)
         minimum = ParameterExtremum("minimum", best_min[0], best_min[1], best_min[2] and lo < best_min[0] < hi)
+
+    # Merge any refusals discovered during root/extremum refinement into samples so
+    # refused_count and SVG polylines never hide or bridge across a discovered hole.
+    if discovered_refusals:
+        by_param: dict[float, ParameterSweepSample] = {s.parameter: s for s in samples}
+        for ref in discovered_refusals:
+            by_param.setdefault(ref.parameter, ref)
+        samples = tuple(by_param[p] for p in sorted(by_param))
+        admitted_count = sum(1 for s in samples if s.status == "ok")
+        refused_count = len(samples) - admitted_count
 
     return ParameterSweepResult(
         parameter_name=parameter_name,
@@ -427,6 +497,24 @@ def sweep_parameter(
 
 def _fmt_num(val: float) -> str:
     return f"{val:.6g}"
+
+
+def _fmt_fraction(val: Fraction) -> str:
+    """Format any exact Fraction as valid scientific/decimal text without OverflowError."""
+    try:
+        return _fmt_num(float(val))
+    except OverflowError:
+        sign = "-" if val < 0 else ""
+        a = abs(val)
+        exp10 = len(str(a.numerator)) - len(str(a.denominator))
+        scaled = a / (Fraction(10) ** exp10) if exp10 >= 0 else a * (Fraction(10) ** (-exp10))
+        while scaled >= 10:
+            scaled /= 10
+            exp10 += 1
+        while scaled < 1:
+            scaled *= 10
+            exp10 -= 1
+        return f"{sign}{float(scaled):.5g}e{exp10:+d}"
 
 
 def _safe_json_script(payload: dict[str, Any]) -> str:
@@ -517,10 +605,7 @@ def render_parameter_sweep_html(
         for num in (0, 1, 2, 3, 4):
             yv_f = y_lo_f + y_range_f * Fraction(num, 4)
             yp = mt + ph - (num / 4.0) * ph
-            try:
-                yv_label = _fmt_num(float(yv_f))
-            except OverflowError:
-                yv_label = f"{float(yv_f / Fraction(10**100)):.3g}e100"
+            yv_label = _fmt_fraction(yv_f)
             svg_parts.append(
                 f'<line x1="{ml:.1f}" y1="{yp:.1f}" x2="{ml+pw:.1f}" y2="{yp:.1f}" '
                 'stroke="#1e293b" stroke-width="1"/>'

@@ -188,3 +188,73 @@ def test_sweep_validation_errors():
         sweep_parameter(lambda x: x, (0.0, 1.0), target=float("nan"))
     with pytest.raises(UnsupportedProblem):
         render_parameter_sweep_html("not_a_sweep")  # type: ignore[arg-type]
+
+
+def test_m49_sol_v1_reproducers():
+    from math import ulp
+    import re
+    from conductor_sim.observables import EnergyBreakdown, ForceEnergyResult
+
+    # P2 #1: asymmetric jumps must NOT produce false roots at any scale
+    res_asym1 = sweep_parameter(lambda x: -1e-8 if x < 0.37 else 1.0, (0.0, 1.0), num_samples=3, target=0.0)
+    assert res_asym1.roots == ()
+    res_asym2 = sweep_parameter(
+        lambda x: -1e-30 if x < 0.37e-12 else 1e-12, (0.0, 1e-12), num_samples=3, target=0.0
+    )
+    assert res_asym2.roots == ()
+
+    # P2 #2a: bisection converges across full binary64 range (-1e308, +1e308)
+    res_wide = sweep_parameter(lambda x: x - 1.0, (-1e308, 1e308), num_samples=3, target=0.0)
+    assert len(res_wide.roots) == 1
+    assert res_wide.roots[0].parameter == 1.0
+    assert res_wide.roots[0].residual == 0.0
+
+    # P2 #2b: subnormal ULP exact representable root 3*u on (0, 4*u)
+    u = ulp(0.0)
+    res_sub = sweep_parameter(lambda x: x - 3.0 * u, (0.0, 4.0 * u), num_samples=3, target=0.0)
+    assert len(res_sub.roots) == 1
+    assert res_sub.roots[0].parameter == 3.0 * u
+    assert res_sub.roots[0].residual == 0.0
+
+    # P2 #3: refusals discovered during root/extremum refinement are retained and break SVG polylines
+    def hole_root(x: float) -> float:
+        if x == 0.25:
+            raise OutsideDomain("hole")
+        return x - 0.2
+
+    res_hole = sweep_parameter(hole_root, (0.0, 1.0), num_samples=3, target=0.0)
+    assert res_hole.roots == ()
+    assert res_hole.refused_count >= 1
+    assert any(s.parameter == 0.25 and s.status == "refused" for s in res_hole.samples)
+    html_hole = render_parameter_sweep_html(res_hole)
+    # Must NOT draw one unbroken polyline connecting x=0 across the x=0.25 hole to x=1
+    polylines = re.findall(r'<polyline [^>]*points="([^"]+)"', html_hole)
+    assert all(len(pts.split()) <= 2 for pts in polylines)
+
+    # P2 #4: smooth interior peak hidden inside the first grid cell [0, 0.25] is found
+    res_edge_peak = sweep_parameter(lambda x: -((x - 0.01) ** 2), (0.0, 1.0), num_samples=5)
+    assert res_edge_peak.maximum is not None
+    assert res_edge_peak.maximum.interior is True
+    assert isclose(res_edge_peak.maximum.parameter, 0.01, abs_tol=1e-7)
+    assert isclose(res_edge_peak.maximum.value, 0.0, abs_tol=1e-12)
+
+    # P2 #5: SVG tick labels at ±1.79e308 use valid scientific notation (no double 'e+208e100')
+    from decimal import Decimal
+
+    res_huge = sweep_parameter(lambda x: x, (-1.79e308, 1.79e308), num_samples=3)
+    html_huge = render_parameter_sweep_html(res_huge)
+    y_ticks = re.findall(r'<text x="68\.0"[^>]*>([^<]+)</text>', html_huge)
+    assert len(y_ticks) == 5
+    for tick in y_ticks:
+        val = Decimal(tick)
+        assert val.is_finite()
+
+    # P2 #6: ForceEnergyResult summary handles fsum intermediate overflow without raising
+    fe_huge = ForceEnergyResult((), EnergyBreakdown(1e308, 1e308, -1e308, "reference"), "custom")
+    sum_fe_huge = summarize_result(fe_huge)
+    assert sum_fe_huge["observables"]["energy"]["total_j"] == 1e308
+    json.dumps(sum_fe_huge, allow_nan=False)
+
+    # P2 #7: custom method name 'custom template' must NOT misclassify as 'parallel_plates'
+    fe_tmpl = ForceEnergyResult((), EnergyBreakdown(0.0, 0.0, 0.0, "reference"), "custom template")
+    assert summarize_result(fe_tmpl)["family"] == "force_energy"
