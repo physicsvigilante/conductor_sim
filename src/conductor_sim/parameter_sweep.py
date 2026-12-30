@@ -53,10 +53,10 @@ class ParameterRoot:
     Either an exact hit (``residual == 0.0``, point bracket ``(p, p)``) or a 1-ULP
     adjacent binary64 sign-change bracket whose endpoint residuals both satisfy
     ``max(|f(lo)-target|, |f(hi)-target|) <= root_rtol * segment_scale`` and whose
-    adjacent 1-ULP secants within the segment agree in sign with ``|s_mid| <= 2.5 * |s_neighbor|``.
-    Note: black-box float64 sampling cannot distinguish a sub-ULP discontinuity whose jump
-    is smaller than ``root_rtol * segment_scale`` and within 2.5x of the local slope from a
-    smooth crossing.
+    adjacent 1-ULP secants within the segment agree in sign with ``|s_mid| <= 2.1 * |s_neighbor|``.
+    Note: black-box float64 sampling cannot distinguish a sub-ULP discontinuity or
+    sub-ULP-residue pole whose effect on float64 samples stays below ``root_rtol * segment_scale``
+    and within 2.1x of the local 1-ULP secant from a smooth crossing.
     """
 
     parameter: float
@@ -405,9 +405,10 @@ def _classify_bracket_candidate(
             "unresolved 1-ULP sign change (endpoint residual exceeds root_rtol * segment_scale)",
         )
 
-    # 3. Two-sided 1-ULP secant-slope consistency (allows up to 2.5x ratio for binary64 quantization).
+    # 3. Two-sided 1-ULP secant-slope consistency (allows up to 2.1x ratio for binary64
+    # quantization up to 2x plus float-multiplication rounding).
     def _slope_consistent(s_neighbor: Fraction) -> bool:
-        return (s_neighbor * cand.s_mid > 0) and (2 * abs(cand.s_mid) <= 5 * abs(s_neighbor))
+        return (s_neighbor * cand.s_mid > 0) and (10 * abs(cand.s_mid) <= 21 * abs(s_neighbor))
 
     if cand.s_left is not None and cand.s_right is not None:
         certified = _slope_consistent(cand.s_left) and _slope_consistent(cand.s_right)

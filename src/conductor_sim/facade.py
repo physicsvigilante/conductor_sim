@@ -341,7 +341,7 @@ _CAPABILITY_FAMILIES: tuple[dict[str, Any], ...] = (
         "report_supported": True,
         "hard_limits": [
             "1D scalar parameter sweeps only; never bridges roots, extrema, or plotted polylines across refused or singular points.",
-            "Hidden singularities inside a refinement bracket abort that root cleanly; non-exact 1-ULP sign changes are promoted to roots only when both bracket residuals meet root_rtol * segment_scale and adjacent 1-ULP secants agree within 2.5x, with all other 1-ULP sign changes reported in unresolved_sign_changes.",
+            "Hidden singularities inside a refinement bracket abort that root cleanly; non-exact 1-ULP sign changes are promoted to roots only when both bracket residuals meet root_rtol * segment_scale and adjacent 1-ULP secants agree within 2.1x, with all other 1-ULP sign changes reported in unresolved_sign_changes.",
         ],
         "supersedes_legacy": [],
     },
