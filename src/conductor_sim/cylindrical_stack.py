@@ -547,8 +547,6 @@ def _solve_cylindrical_stack(
         lambda_axis,
     ) = _build_cylindrical_coupling(problem)
 
-    q_axis_dec = Fraction(str(problem.axial_line_charge_c_per_m)) * Fraction(str(problem.length_m))
-
     def _assemble_solution(state: _State) -> CylindricalStackSolution:
         results = []
         for cond, v, q, q_in, q_out in zip(
@@ -698,14 +696,12 @@ def _solve_cylindrical_stack(
         )
         return _assemble_solution(state)
 
-    group_abs_bounds: dict[int, tuple[Fraction, Fraction]] | None = None
-    gap_abs_bounds: tuple[tuple[Fraction, Fraction], ...] | None = None
-    if initial_charges is None and lambda_axis != _ZERO:
+    def _build_representability_bounds() -> tuple[
+        tuple[tuple[Fraction, Fraction], ...],
+        tuple[tuple[Fraction, Fraction], ...],
+    ]:
         half_u = Fraction(ulp(0.0)) / 2
         max_f64_edge = Fraction(sys.float_info.max) + Fraction(ulp(sys.float_info.max)) / 2
-        zero_ref_idx: int | None = None
-        if problem.voltage_reference is not None and problem.voltage_reference.potential_v == 0.0:
-            zero_ref_idx = problem.conductor_ids.index(problem.voltage_reference.conductor_id)
 
         def _gap_charge_bounds(g: int) -> tuple[Fraction, Fraction]:
             min_g = half_u
@@ -724,9 +720,7 @@ def _solve_cylindrical_stack(
             if r_right_in > _ZERO:
                 _add_coeff(1 / (two_pi_l * r_right_in))
             sub = gap_sublayers[g]
-            s_gap = _ZERO
-            for lo, hi, kappa, _ln_r, s_layer, _bd in sub:
-                s_gap += s_layer
+            for lo, hi, kappa, _ln_r, _s_layer, _bd in sub:
                 _add_coeff(1 / (two_pi_l * lo))
                 _add_coeff(1 / (two_pi_l * hi))
                 _add_coeff(1 / (two_pi_eps0_l * kappa * lo))
@@ -735,8 +729,6 @@ def _solve_cylindrical_stack(
                 if pol_factor > _ZERO:
                     _add_coeff(pol_factor / (two_pi_l * lo))
                     _add_coeff(pol_factor / (two_pi_l * hi))
-            if zero_ref_idx is not None and zero_ref_idx in (g, g + 1):
-                _add_coeff(s_gap)
             if problem.gap_layers is not None:
                 r0, _, k0, *_ = sub[0]
                 f0 = abs(1 - 1 / k0)
@@ -757,17 +749,12 @@ def _solve_cylindrical_stack(
                         _add_coeff(dk / (two_pi_l * r_if))
             return (min_g, max_g)
 
-        gap_abs_bounds = tuple(_gap_charge_bounds(g) for g in range(len(conductors) - 1))
-        outer_id = conductors[-1].conductor_id
-        group_abs_bounds = {}
-        for g_idx, grp in enumerate(problem.groups):
-            if len(grp.members) == 1:
-                min_q = max(half_u, half_u * length_f)
-                max_q = min(max_f64_edge, max_f64_edge * length_f)
-                if grp.members[0] == outer_id:
-                    min_q = max(min_q, gap_abs_bounds[-1][0])
-                    max_q = min(max_q, gap_abs_bounds[-1][1])
-                group_abs_bounds[g_idx] = (min_q, max_q)
+        shell_bounds = tuple(
+            (max(half_u, half_u * length_f), min(max_f64_edge, max_f64_edge * length_f))
+            for _ in conductors
+        )
+        gap_bounds = tuple(_gap_charge_bounds(g) for g in range(len(conductors) - 1))
+        return shell_bounds, gap_bounds
 
     state = _solve_coupling(
         coupling,
@@ -777,10 +764,8 @@ def _solve_cylindrical_stack(
         initial_charges=initial_charges,
         reference_type=CylindricalVoltageReference,
         stack_label="cylindrical",
-        decimal_required_total=-q_axis_dec,
         conserved_fixed_groups=conserved_fixed_groups,
-        group_abs_charge_bounds=group_abs_bounds,
-        gap_abs_charge_bounds=gap_abs_bounds,
+        representability_bounds=_build_representability_bounds if initial_charges is None else None,
     )
     return _assemble_solution(state)
 

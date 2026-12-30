@@ -1375,3 +1375,133 @@ class TestSolV4RegressionProbes:
                     )
                 )
                 assert tuple(c.net_charge_c for c in sol3.conductor_results) == (-7 * u, 4 * u, -2 * u)
+
+    def test_v12_exact_lp_potential_normal_range_wired_groups_and_unknown_ref(self):
+        from math import log, ulp
+
+        u = ulp(0.0)
+        shells = (
+            ConcentricConductor("a", 0.01, 0.02),
+            ConcentricConductor("b", 0.04, 0.05),
+            ConcentricConductor("c", 0.10, 0.12),
+        )
+
+        # v12 P2 #1: non-greedy exact LP solves multi-gap potential cancellation in both orders
+        L1 = 1.05
+        eps1 = 2.0 * log(2.0) / (2.0 * pi * L1)
+        g1 = (
+            ConductorGroup(("a",), FixedNetCharge(-8 * u)),
+            ConductorGroup(("b",), FixedNetCharge(-14 * u)),
+            ConductorGroup(("c",), FixedNetCharge(7 * u)),
+        )
+        r1_f = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, L1, g1, permittivity_f_per_m=eps1,
+                axial_line_charge_c_per_m=14 * u,
+                voltage_reference=CylindricalVoltageReference("a", 0.0),
+            )
+        )
+        r1_r = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, L1, g1[::-1], permittivity_f_per_m=eps1,
+                axial_line_charge_c_per_m=14 * u,
+                voltage_reference=CylindricalVoltageReference("a", 0.0),
+            )
+        )
+        assert tuple(c.net_charge_c for c in r1_f.conductor_results) == (-8 * u, -14 * u, 7 * u)
+        assert r1_f.conductor_results == r1_r.conductor_results
+        assert r1_f.gap_enclosed_charges_c == r1_r.gap_enclosed_charges_c
+
+        # v12 P2 #2: normal-range rounding balance is order-invariant, preserves both q values, avoids V overflow
+        L2 = nextafter(1.0, float("inf"))
+        q2 = -(3.0 * L2) / 2.0
+        eps2 = float.fromhex("0x1.52e572b9ef0f5p-972")
+        g2 = (
+            ConductorGroup(("a",), FixedNetCharge(q2)),
+            ConductorGroup(("b",), FixedNetCharge(0.0)),
+            ConductorGroup(("c",), FixedNetCharge(q2)),
+        )
+        r2_f = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, L2, g2, permittivity_f_per_m=eps2,
+                axial_line_charge_c_per_m=3.0,
+                voltage_reference=CylindricalVoltageReference("c", sys.float_info.max),
+            )
+        )
+        r2_r = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, L2, g2[::-1], permittivity_f_per_m=eps2,
+                axial_line_charge_c_per_m=3.0,
+                voltage_reference=CylindricalVoltageReference("c", sys.float_info.max),
+            )
+        )
+        assert tuple(c.net_charge_c for c in r2_f.conductor_results) == (q2, 0.0, q2)
+        assert r2_f.conductor_results == r2_r.conductor_results
+        assert r2_f.gap_enclosed_charges_c == r2_r.gap_enclosed_charges_c
+
+        # v12 P2 #3: wired-group interior-gap feasibility preserves group charges and inner sigma
+        shells3 = (
+            ConcentricConductor("x", 1 / 16, 1 / 8),
+            ConcentricConductor("a", 1 / 4, 1 / 2),
+            ConcentricConductor("b", 21 / 32, 3 / 4),
+            ConcentricConductor("c", 7 / 8, 1.0),
+        )
+        g3 = (
+            ConductorGroup(("x", "a"), FixedNetCharge(-5 * u)),
+            ConductorGroup(("b",), FixedNetCharge(13 * u)),
+            ConductorGroup(("c",), FixedNetCharge(-10 * u)),
+        )
+        layers3 = (
+            (DielectricLayer(1 / 8, 1.0),),
+            (DielectricLayer(5 / 32, 1.0),),
+            (DielectricLayer(1 / 8, 1.5),),
+        )
+        r3_f = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells3, 1.25, g3, axial_line_charge_c_per_m=2 * u,
+                gap_layers=layers3,
+                voltage_reference=CylindricalVoltageReference("c", 0.0),
+            )
+        )
+        r3_r = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells3, 1.25, g3[::-1], axial_line_charge_c_per_m=2 * u,
+                gap_layers=layers3,
+                voltage_reference=CylindricalVoltageReference("c", 0.0),
+            )
+        )
+        assert r3_f.conductor_result("b").inner_sigma_c_per_m2 == u
+        assert r3_f.conductor_results == r3_r.conductor_results
+        assert r3_f.gap_enclosed_charges_c == r3_r.gap_enclosed_charges_c
+
+        # v12 validation regression: unknown conductor at 0 V raises UnsupportedProblem, not ValueError
+        for ref_v in (0.0, 1.0):
+            with pytest.raises(UnsupportedProblem):
+                solve_cylindrical_stack(
+                    CylindricalStackProblem(
+                        shells, 1.0,
+                        (
+                            ConductorGroup(("a",), FixedNetCharge(-1.0)),
+                            ConductorGroup(("b",), FixedNetCharge(0.0)),
+                            ConductorGroup(("c",), FixedNetCharge(0.0)),
+                        ),
+                        axial_line_charge_c_per_m=1.0,
+                        voltage_reference=CylindricalVoltageReference("missing", ref_v),
+                    )
+                )
+
+        # Decimal axial-charge balance must not pollute a zero-charge gauge shell
+        sol_dec = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, 1.0,
+                (
+                    ConductorGroup(("a",), FixedNetCharge(-0.1)),
+                    ConductorGroup(("b",), FixedNetCharge(-0.2)),
+                    ConductorGroup(("c",), FixedNetCharge(0.0)),
+                ),
+                axial_line_charge_c_per_m=0.3,
+                voltage_reference=CylindricalVoltageReference("c", 0.0),
+            )
+        )
+        assert sol_dec.conductor_result("c").net_charge_c == 0.0
+        assert sol_dec.gap_enclosed_charges_c[1] == 0.0
