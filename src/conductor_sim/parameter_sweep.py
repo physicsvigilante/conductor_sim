@@ -173,15 +173,18 @@ def _refine_root(
     ya: float,
     b: float,
     yb: float,
+    seg_lo: float,
+    seg_hi: float,
+    seg_values: dict[float, float],
     target_f: Fraction,
     discovered_refusals: list[ParameterSweepSample],
 ) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
     """Refine a bracketed sign change via bisection.
 
-    Returns ``(ParameterRoot, None)`` for an exact hit or a binary64-resolved continuous
+    Returns ``(ParameterRoot, None)`` for an exact hit or a binary64-resolved C1-consistent
     crossing, ``(None, ParameterSignChange)`` for a 1-ULP unresolved sign change (jump,
-    unguarded pole, or sub-ULP transition), and ``(None, None)`` if an interior refusal
-    aborts the bracket.
+    sloped discontinuity, unguarded pole, or sub-ULP transition), and ``(None, None)`` if an
+    interior refusal aborts the bracket.
     """
     lo, hi = a, b
     ylo, yhi = ya, yb
@@ -227,33 +230,51 @@ def _refine_root(
             "divergent sign change (pole-like residual growth)",
         )
 
-    # 2. Two-sided local continuity check across immediate binary64 neighbors of the
-    # converged 1-ULP bracket [lo, hi]. A resolved continuous crossing approaches target
-    # continuously on both sides relative to each side's own 1-ULP step; any step jump
-    # (even with a 1-ULP ramp on one side) or sub-ULP transition fails this check and is
-    # reported honestly as an unresolved sign change rather than a certified root.
-    diff_left: Fraction | None = None
+    # 2. Two-sided 1-ULP secant-slope continuity check within the contiguous admitted
+    # segment [seg_lo, seg_hi]. Across a resolved smooth crossing, the secant slope across
+    # [lo, hi] matches the sign of the adjacent 1-ULP secants and does not jump by more than
+    # 1.5x above either neighbor; flat/sloped jumps and sub-ULP transitions fail and are
+    # reported honestly in unresolved_sign_changes rather than promoted to certified roots.
+    s_mid = (Fraction(yhi) - Fraction(ylo)) / (Fraction(hi) - Fraction(lo))
+    s_left: Fraction | None = None
     lo_prev = nextafter(lo, float("-inf"))
-    if a <= lo_prev < lo:
-        p_left = _eval_sample(evaluator, lo_prev)
-        if p_left.status == "ok" and p_left.value is not None:
-            diff_left = abs(Fraction(ylo) - Fraction(p_left.value))
+    if seg_lo <= lo_prev < lo:
+        if lo_prev in seg_values:
+            y_left: float | None = seg_values[lo_prev]
         else:
-            discovered_refusals.append(p_left)
-    diff_right: Fraction | None = None
+            p_left = _eval_sample(evaluator, lo_prev)
+            if p_left.status == "ok" and p_left.value is not None:
+                y_left = p_left.value
+            else:
+                discovered_refusals.append(p_left)
+                y_left = None
+        if y_left is not None:
+            s_left = (Fraction(ylo) - Fraction(y_left)) / (Fraction(lo) - Fraction(lo_prev))
+
+    s_right: Fraction | None = None
     hi_next = nextafter(hi, float("inf"))
-    if hi < hi_next <= b:
-        p_right = _eval_sample(evaluator, hi_next)
-        if p_right.status == "ok" and p_right.value is not None:
-            diff_right = abs(Fraction(p_right.value) - Fraction(yhi))
+    if hi < hi_next <= seg_hi:
+        if hi_next in seg_values:
+            y_right: float | None = seg_values[hi_next]
         else:
-            discovered_refusals.append(p_right)
-    if diff_left is not None and diff_right is not None:
-        certified = (rlo <= 16 * diff_left) and (rhi <= 16 * diff_right)
-    elif diff_left is not None:
-        certified = (rlo <= 16 * diff_left) and (rhi <= 16 * diff_left)
-    elif diff_right is not None:
-        certified = (rlo <= 16 * diff_right) and (rhi <= 16 * diff_right)
+            p_right = _eval_sample(evaluator, hi_next)
+            if p_right.status == "ok" and p_right.value is not None:
+                y_right = p_right.value
+            else:
+                discovered_refusals.append(p_right)
+                y_right = None
+        if y_right is not None:
+            s_right = (Fraction(y_right) - Fraction(yhi)) / (Fraction(hi_next) - Fraction(hi))
+
+    def _slope_consistent(s_neighbor: Fraction) -> bool:
+        return (s_neighbor * s_mid > 0) and (2 * abs(s_mid) <= 3 * abs(s_neighbor))
+
+    if s_left is not None and s_right is not None:
+        certified = _slope_consistent(s_left) and _slope_consistent(s_right)
+    elif s_left is not None:
+        certified = _slope_consistent(s_left)
+    elif s_right is not None:
+        certified = _slope_consistent(s_right)
     else:
         certified = False
     if not certified:
@@ -348,6 +369,9 @@ def _refine_extremum(
             break
         if (fc >= fd) if maximize else (fc <= fd):
             hi = d
+            if _is_tiny_interval(lo, hi):
+                _probe_tiny_interval(lo, hi)
+                break
             d, fd = c, fc
             c = _lerp(hi, lo, _INV_PHI)
             if not (lo < c < d):
@@ -362,6 +386,9 @@ def _refine_extremum(
                 best_p, best_y = c, fc
         else:
             lo = c
+            if _is_tiny_interval(lo, hi):
+                _probe_tiny_interval(lo, hi)
+                break
             c, fc = d, fd
             d = _lerp(lo, hi, _INV_PHI)
             if not (c < d < hi):
@@ -453,6 +480,9 @@ def sweep_parameter(
         seen_params: set[float] = set()
         seen_unresolved: set[tuple[float, float]] = set()
         for seg in segments:
+            seg_lo = seg[0].parameter
+            seg_hi = seg[-1].parameter
+            seg_values = {s.parameter: s.value for s in seg if s.value is not None}
             for idx, s in enumerate(seg):
                 assert s.value is not None
                 if _sign_exact(s.value, target_f) == 0:
@@ -471,6 +501,9 @@ def sweep_parameter(
                             s.value,
                             s_next.parameter,
                             s_next.value,
+                            seg_lo,
+                            seg_hi,
+                            seg_values,
                             target_f,
                             discovered_refusals,
                         )

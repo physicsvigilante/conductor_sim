@@ -426,3 +426,43 @@ def test_m49_sol_v3_reproducers():
     assert res_iso.maximum.value == 0.0
     assert res_iso.maximum.interior is False
     assert res_iso.refused_count >= 2
+
+
+def test_m49_sol_v4_reproducers():
+    from math import ulp
+
+    # P2 #1: sloped discontinuity jumping across zero fails secant-slope continuity
+    p = 0.375
+    up = ulp(p)
+    res_sloped_disc = sweep_parameter(
+        lambda x: (x - p) / up + (-1.0 if x < p else 1.0),
+        (0.0, 1.0),
+        num_samples=3,
+        target=0.0,
+        find_extrema=False,
+    )
+    assert res_sloped_disc.roots == ()
+    assert len(res_sloped_disc.unresolved_sign_changes) == 1
+
+    # P2 #2: denser grid preserves resolved linear crossing using contiguous segment neighbors
+    u1 = ulp(1.0)
+    lin_fn = lambda x: (x - 1.0) / u1 - 1.5
+    for ns in (3, 5):
+        res_lin = sweep_parameter(lin_fn, (1.0, 1.0 + 4.0 * u1), num_samples=ns, target=0.0, find_extrema=False)
+        assert len(res_lin.roots) == 1
+        assert res_lin.roots[0].bracket == (1.0 + u1, 1.0 + 2.0 * u1)
+        assert res_lin.unresolved_sign_changes == ()
+
+    # P2 #3: refusal inside a bracket that just shrunk to <=16 ULP does not abort tiny-interval scan
+    def _shrink_hole_k4(x: float) -> float:
+        k = round((x - 1.0) / u1)
+        if k == 4:
+            raise OutsideDomain("hole at k=4")
+        return -float((k - 1) ** 2)
+
+    res_shrink = sweep_parameter(_shrink_hole_k4, (1.0, 1.0 + 34.0 * u1), num_samples=3)
+    assert res_shrink.maximum is not None
+    assert res_shrink.maximum.parameter == 1.0 + u1
+    assert res_shrink.maximum.value == 0.0
+    assert res_shrink.maximum.interior is True
+    assert res_shrink.refused_count >= 1
