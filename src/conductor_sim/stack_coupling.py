@@ -227,15 +227,37 @@ def _solve_coupling(
                         and abs_res <= Fraction((len(targets) + 1) * ulp(max_abs))
                         and abs_res <= Fraction(max_abs) * Fraction(len(targets) + 1, 1 << 51)
                     )
-                    large_groups = (
-                        sorted(
+                    # Also accept when authored conductor charges sum identically to the nearest
+                    # representable binary64 float of a non-zero exact cavity balance (including
+                    # subnormal axial-charge products such as 7*ulp(0) * 1.125 -> 8*ulp(0)).
+                    try:
+                        req_f = float(required_total)
+                        exact_rounded_cavity_balance = (
+                            initial_charges is None
+                            and required_total != _ZERO
+                            and isfinite(req_f)
+                            and req_f != 0.0
+                            and total == Fraction(req_f)
+                        )
+                    except OverflowError:
+                        exact_rounded_cavity_balance = False
+
+                    if within_ulp_tol:
+                        large_groups = sorted(
                             (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
                             key=lambda idx: abs(targets[idx]),
                             reverse=True,
                         )
-                        if within_ulp_tol else []
-                    )
-                    if not (within_ulp_tol and large_groups):
+                    elif exact_rounded_cavity_balance:
+                        large_groups = sorted(
+                            (idx for idx, q in targets.items() if abs(q) >= 2 * abs_res),
+                            key=lambda idx: abs(targets[idx]),
+                            reverse=True,
+                        )
+                    else:
+                        large_groups = []
+
+                    if not large_groups:
                         if required_total == _ZERO:
                             raise UnsupportedProblem(
                                 f"zero {stack_label} exterior displacement requires neutral total charge"

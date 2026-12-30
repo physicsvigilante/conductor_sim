@@ -1099,3 +1099,25 @@ class TestSolV4RegressionProbes:
         )
         with pytest.raises(UnsupportedProblem):
             solve_cylindrical_stack(stack)
+
+    def test_correctly_rounded_subnormal_cavity_balance_is_accepted(self):
+        from math import ulp
+
+        # v5 P2: exact enclosed charge 7.875*u rounds in binary64 to 8*u; (-8*u, 0.0) must solve cleanly
+        u = ulp(0.0)
+        sol = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                (ConcentricConductor("a", 0.05, 0.1), ConcentricConductor("b", 0.2, 0.2)),
+                1.125,
+                (
+                    ConductorGroup(("a",), FixedNetCharge(-(7 * u * 1.125))),
+                    ConductorGroup(("b",), FixedNetCharge(0.0)),
+                ),
+                permittivity_f_per_m=1.0,
+                axial_line_charge_c_per_m=7 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        assert sol.conductor_result("a").net_charge_c == -(7 * u * 1.125)
+        assert sol.conductor_result("b").net_charge_c == 0.0
+        assert sol.gap_enclosed_charges_c == (0.0,)
