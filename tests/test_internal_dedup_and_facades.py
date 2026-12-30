@@ -156,10 +156,18 @@ def test_sol_v1_dedup_reproducers(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     )
     from conductor_sim.geometry import SphereBoundary
 
-    # P2 #1: SphereBoundary.first_hit preserves compensated dot product on both Python 3.10 and 3.12
-    hit = SphereBoundary((0.0, 0.0, 0.0), 1.0).first_hit((0.02, 2.0, 0.1), (0.0, 1.0, 0.0))
-    assert hit is not None
-    assert isclose(hit, 1.0, rel_tol=1e-12)
+    # P2 #1 & v2 regressions: _vec.dot preserves exact built-in sum() parity (no Python 3.10/3.12
+    # divergence from baseline geometry._dot, and no OverflowError on finite large segments).
+    import sys
+
+    assert _vec.dot((1e154, 1e154, 0.0), (1e154, 1e154, 0.0)) == float("inf")
+    assert SphereBoundary((0.0, 0.0, 0.0), 1.0).first_hit((2.0, 0.0, 0.0), (1e154, 1e154, 0.0)) is None
+    if sys.version_info >= (3, 12):
+        hit312 = SphereBoundary((0.0, 0.0, 0.0), 1.0).first_hit((0.02, 2.0, 0.1), (0.0, 1.0, 0.0))
+        assert hit312 is not None and isclose(hit312, 1.0, rel_tol=1e-12)
+    else:
+        hit310 = SphereBoundary((0.0, 0.0, 0.0), 1.0).first_hit((0.1, 1.3, 0.9), (0.0, 0.9999999999999999, 0.0))
+        assert hit310 is not None and isclose(hit310, 1.0, rel_tol=1e-12)
 
     # P2 #2: custom os.PathLike[str] accepted by planar, network, and sweep writers
     class _CustomPath:

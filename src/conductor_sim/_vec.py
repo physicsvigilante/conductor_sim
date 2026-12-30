@@ -31,7 +31,7 @@ def scale(a: Vector3, factor: float) -> Vector3:
 
 
 def dot(a: Vector3, b: Vector3) -> float:
-    return fsum((a[0] * b[0], a[1] * b[1], a[2] * b[2]))
+    return sum(x * y for x, y in zip(a, b))
 
 
 def dot_exact_sum(a: Vector3, b: Vector3) -> float:
