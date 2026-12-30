@@ -5,6 +5,8 @@ from __future__ import annotations
 from bisect import bisect_left
 from dataclasses import KW_ONLY, dataclass, field
 from fractions import Fraction
+from math import ulp
+import sys
 
 from .dielectric_layers import (
     DielectricInterfaceCharge,
@@ -166,6 +168,7 @@ def _solve_planar_stack(
     initial_charges: tuple[Fraction, ...] | None = None,
     *,
     fixed_voltages: tuple[Fraction, ...] | None = None,
+    conserved_fixed_groups: frozenset[int] = frozenset(),
 ) -> PlanarStackSolution:
     positions = tuple(map(Fraction, problem.plate_positions_m))
     area = Fraction(problem.area_m2)
@@ -184,85 +187,157 @@ def _solve_planar_stack(
             for layers in validated_gaps
         )
 
+    def _build_representability_bounds() -> tuple[
+        tuple[tuple[Fraction, Fraction], ...],
+        tuple[tuple[Fraction, Fraction], ...],
+    ]:
+        half_u = Fraction(ulp(0.0)) / 2
+        max_f64_edge = Fraction(sys.float_info.max) + Fraction(ulp(sys.float_info.max)) / 2
+
+        def _gap_charge_bounds(g: int) -> tuple[Fraction, Fraction]:
+            min_g = half_u
+            max_g = max_f64_edge
+
+            def _add_coeff(c: Fraction) -> None:
+                nonlocal min_g, max_g
+                if c > _ZERO:
+                    min_g = max(min_g, half_u / c)
+                    max_g = min(max_g, max_f64_edge / c)
+
+            _add_coeff(1 / area)
+            layers = validated_gaps[g]
+            for _lo, _hi, kappa in layers:
+                eps_layer = (Fraction(problem.permittivity_f_per_m) if problem.gap_layers is None else eps0 * kappa)
+                _add_coeff(1 / (area * eps_layer))
+                if problem.gap_layers is not None:
+                    pol_factor = abs(1 - eps0 / eps_layer)
+                    if pol_factor > _ZERO:
+                        _add_coeff(pol_factor / area)
+            if problem.gap_layers is not None:
+                k0 = layers[0][2]
+                f0 = abs(1 - 1 / k0)
+                if f0 > _ZERO:
+                    _add_coeff(f0)
+                    _add_coeff(f0 / area)
+                for idx_l in range(len(layers) - 1):
+                    k1, k2 = layers[idx_l][2], layers[idx_l + 1][2]
+                    dk = abs(1 / k2 - 1 / k1)
+                    if dk > _ZERO:
+                        _add_coeff(dk)
+                        _add_coeff(dk / area)
+                kl = layers[-1][2]
+                fl = abs(1 - 1 / kl)
+                if fl > _ZERO:
+                    _add_coeff(fl)
+                    _add_coeff(fl / area)
+            return (min_g, max_g)
+
+        plate_bounds = tuple((half_u, max_f64_edge) for _ in problem.plate_ids)
+        gap_bounds = tuple(_gap_charge_bounds(g) for g in range(len(validated_gaps)))
+        return plate_bounds, gap_bounds
+
+    def _assemble_solution(state: _State) -> PlanarStackSolution:
+        results = tuple(PlanarPlateResult(name, _representable(v, "plate potential"),
+                                          _representable(q, "plate charge"),
+                                          _representable(a, "left-face charge"),
+                                          _representable(b, "right-face charge"),
+                                          _representable(a / area, "left surface density"),
+                                          _representable(b / area, "right surface density"))
+                        for name, v, q, a, b in zip(problem.plate_ids, state.voltages, state.charges,
+                                                    state.left_faces, state.right_faces))
+        displacements = tuple(q / area for q in state.right_faces[:-1])
+
+        gap_fields_out: list[float | None] = []
+        layer_fields: list[DielectricLayerField] = []
+        interfaces: list[DielectricInterfaceCharge] = []
+        gap_sublayers: list[tuple[tuple[Fraction, Fraction, Fraction, Fraction], ...]] = []
+
+        for g, (d_gap, layers) in enumerate(zip(displacements, validated_gaps)):
+            kappas = {kappa for _, _, kappa in layers}
+            sub = []
+            for idx, (lo, hi, kappa) in enumerate(layers):
+                eps_layer = (Fraction(problem.permittivity_f_per_m) if problem.gap_layers is None else eps0 * kappa)
+                e_layer = d_gap / eps_layer
+                sub.append((lo, hi, kappa, e_layer))
+                if problem.gap_layers is not None:
+                    p_layer = (1 - eps0 / eps_layer) * d_gap
+                    layer_fields.append(DielectricLayerField(
+                        g, idx,
+                        _representable(lo, "layer start"),
+                        _representable(hi, "layer end"),
+                        _representable(kappa, "relative permittivity"),
+                        _representable(d_gap, "gap displacement"),
+                        _representable(e_layer, "layer electric field"),
+                        _representable(p_layer, "layer polarization"),
+                    ))
+            gap_sublayers.append(tuple(sub))
+            if len(kappas) == 1:
+                gap_fields_out.append(_representable(sub[0][3], "gap field"))
+            else:
+                gap_fields_out.append(None)
+
+            if problem.gap_layers is not None:
+                k0 = layers[0][2]
+                sigma_left = -(1 - 1 / k0) * d_gap
+                interfaces.append(DielectricInterfaceCharge(
+                    "gap", g, float(layers[0][0]), "conductor_left", None, float(k0),
+                    _representable(sigma_left, "bound surface density"),
+                    _representable(sigma_left * area, "bound face charge"),
+                ))
+                for idx in range(len(layers) - 1):
+                    k1, k2 = layers[idx][2], layers[idx + 1][2]
+                    sigma_if = (1 / k2 - 1 / k1) * d_gap
+                    interfaces.append(DielectricInterfaceCharge(
+                        "gap", g, float(layers[idx][1]), "dielectric_interface", float(k1), float(k2),
+                        _representable(sigma_if, "bound surface density"),
+                        _representable(sigma_if * area, "bound interface charge"),
+                    ))
+                kl = layers[-1][2]
+                sigma_right = (1 - 1 / kl) * d_gap
+                interfaces.append(DielectricInterfaceCharge(
+                    "gap", g, float(layers[-1][1]), "conductor_right", float(kl), None,
+                    _representable(sigma_right, "bound surface density"),
+                    _representable(sigma_right * area, "bound face charge"),
+                ))
+
+        return PlanarStackSolution(
+            problem, results,
+            tuple(_representable(d, "gap displacement") for d in displacements),
+            tuple(gap_fields_out),
+            tuple(layer_fields),
+            tuple(interfaces),
+            state,
+            tuple(gap_sublayers),
+        )
+
     coupling = _Coupling(tuple(_Gap(elastance) for elastance in gap_elastances))
     if fixed_voltages is not None:
         left_f, right_f = coupling.face_charges(fixed_voltages)
         state = _State(coupling, fixed_voltages, left_f, right_f, tuple(a + b for a, b in zip(left_f, right_f)))
-    else:
-        state = _solve_coupling(coupling, problem.plate_ids, problem.groups,
-                                reference=problem.voltage_reference, initial_charges=initial_charges)
-    results = tuple(PlanarPlateResult(name, _representable(v, "plate potential"),
-                                      _representable(q, "plate charge"),
-                                      _representable(a, "left-face charge"),
-                                      _representable(b, "right-face charge"),
-                                      _representable(a / area, "left surface density"),
-                                      _representable(b / area, "right surface density"))
-                    for name, v, q, a, b in zip(problem.plate_ids, state.voltages, state.charges,
-                                                state.left_faces, state.right_faces))
-    displacements = tuple(q / area for q in state.right_faces[:-1])
+        return _assemble_solution(state)
 
-    gap_fields_out: list[float | None] = []
-    layer_fields: list[DielectricLayerField] = []
-    interfaces: list[DielectricInterfaceCharge] = []
-    gap_sublayers: list[tuple[tuple[Fraction, Fraction, Fraction, Fraction], ...]] = []
-
-    for g, (d_gap, layers) in enumerate(zip(displacements, validated_gaps)):
-        kappas = {kappa for _, _, kappa in layers}
-        sub = []
-        for idx, (lo, hi, kappa) in enumerate(layers):
-            eps_layer = (Fraction(problem.permittivity_f_per_m) if problem.gap_layers is None else eps0 * kappa)
-            e_layer = d_gap / eps_layer
-            sub.append((lo, hi, kappa, e_layer))
-            if problem.gap_layers is not None:
-                p_layer = (1 - eps0 / eps_layer) * d_gap
-                layer_fields.append(DielectricLayerField(
-                    g, idx,
-                    _representable(lo, "layer start"),
-                    _representable(hi, "layer end"),
-                    _representable(kappa, "relative permittivity"),
-                    _representable(d_gap, "gap displacement"),
-                    _representable(e_layer, "layer electric field"),
-                    _representable(p_layer, "layer polarization"),
-                ))
-        gap_sublayers.append(tuple(sub))
-        if len(kappas) == 1:
-            gap_fields_out.append(_representable(sub[0][3], "gap field"))
-        else:
-            gap_fields_out.append(None)
-
-        if problem.gap_layers is not None:
-            k0 = layers[0][2]
-            sigma_left = -(1 - 1 / k0) * d_gap
-            interfaces.append(DielectricInterfaceCharge(
-                "gap", g, float(layers[0][0]), "conductor_left", None, float(k0),
-                _representable(sigma_left, "bound surface density"),
-                _representable(sigma_left * area, "bound face charge"),
-            ))
-            for idx in range(len(layers) - 1):
-                k1, k2 = layers[idx][2], layers[idx + 1][2]
-                sigma_if = (1 / k2 - 1 / k1) * d_gap
-                interfaces.append(DielectricInterfaceCharge(
-                    "gap", g, float(layers[idx][1]), "dielectric_interface", float(k1), float(k2),
-                    _representable(sigma_if, "bound surface density"),
-                    _representable(sigma_if * area, "bound interface charge"),
-                ))
-            kl = layers[-1][2]
-            sigma_right = (1 - 1 / kl) * d_gap
-            interfaces.append(DielectricInterfaceCharge(
-                "gap", g, float(layers[-1][1]), "conductor_right", float(kl), None,
-                _representable(sigma_right, "bound surface density"),
-                _representable(sigma_right * area, "bound face charge"),
-            ))
-
-    return PlanarStackSolution(
-        problem, results,
-        tuple(_representable(d, "gap displacement") for d in displacements),
-        tuple(gap_fields_out),
-        tuple(layer_fields),
-        tuple(interfaces),
-        state,
-        tuple(gap_sublayers),
+    state = _solve_coupling(
+        coupling, problem.plate_ids, problem.groups,
+        reference=problem.voltage_reference, initial_charges=initial_charges,
+        conserved_fixed_groups=conserved_fixed_groups,
+        representability_bounds=_build_representability_bounds if initial_charges is None else None,
     )
+    try:
+        return _assemble_solution(state)
+    except UnsupportedProblem as exc:
+        if initial_charges is not None:
+            raise
+        try:
+            state_lp = _solve_coupling(
+                coupling, problem.plate_ids, problem.groups,
+                reference=problem.voltage_reference, initial_charges=None,
+                conserved_fixed_groups=conserved_fixed_groups,
+                representability_bounds=_build_representability_bounds,
+                force_rounding_cell_lp=True,
+            )
+            return _assemble_solution(state_lp)
+        except UnsupportedProblem:
+            raise exc from None
 
 
 def solve_planar_stack(problem: PlanarStackProblem) -> PlanarStackSolution:

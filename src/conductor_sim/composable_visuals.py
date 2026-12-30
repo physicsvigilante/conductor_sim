@@ -6,6 +6,11 @@ preserving full backwards compatibility for public and internal imports.
 """
 from __future__ import annotations
 
+from ._cylindrical_stack_visuals import (
+    render_cylindrical_stack_html,
+    sample_cylindrical_stack_view,
+    write_cylindrical_stack_html,
+)
 from ._planar_stack_visuals import (
     render_planar_stack_html,
     sample_planar_stack_view,
@@ -23,4 +28,7 @@ __all__ = [
     "sample_planar_stack_view",
     "render_planar_stack_html",
     "write_planar_stack_html",
+    "sample_cylindrical_stack_view",
+    "render_cylindrical_stack_html",
+    "write_cylindrical_stack_html",
 ]

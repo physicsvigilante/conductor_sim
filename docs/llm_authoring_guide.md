@@ -6,7 +6,7 @@ This compact reference is designed for LLMs and engineers authoring JEE Advanced
 
 1. **Strict SI units everywhere:** `m`, `C`, `V`, `F`, `N`, `J`, `s`, `kg`.
 2. **Never superpose separately solved responding conductors.** Put all cavities, charges, shells, plates, or circuit elements into one qualified model.
-3. **Prefer the M42a–M48 composable core** over legacy `*Backend` classes (`ConcentricShellBackend`, `ImageChargeShellBackend`, `External*SphereBackend`, etc.), which are kept for backward compatibility.
+3. **Prefer the M42a–M50 composable core** over legacy `*Backend` classes (`ConcentricShellBackend`, `ImageChargeShellBackend`, `External*SphereBackend`, etc.), which are kept for backward compatibility.
 4. **Always inspect `summarize_result(sol)["invariants"]` and `["limits"]`** before quoting a numerical answer.
 5. **Refuse honestly** when a problem falls outside the qualified scope rather than substituting a different physical model.
 
@@ -17,6 +17,7 @@ This compact reference is designed for LLMs and engineers authoring JEE Advanced
 | 1 conducting sphere + 0–N spherical cavities + 3D charges + optional uniform $\mathbf{E}_0$ | `SphericalConductorProblem` | `solve_model` (`solve_spherical_conductor`), `force_energy` | `export_html_report` |
 | 1–N concentric spherical shells/spheres + wires + layered dielectrics + switching | `SphericalStackProblem` | `solve_model` (`solve_spherical_stack`), `switch_conductor_stack`, `quasistatic_stack_transition` | `export_html_report` |
 | 2–N parallel conducting plates + wires + series dielectric layers + switching | `PlanarStackProblem` | `solve_model` (`solve_planar_stack`), `switch_conductor_stack`, `quasistatic_stack_transition` | `export_html_report` |
+| 2–N concentric coaxial cylinders + radial dielectric layers + breakdown + axial line charge + switching | `CylindricalStackProblem` | `solve_model` (`solve_cylindrical_stack`), `max_safe_coaxial_voltage_v`, `switch_conductor_stack`, `quasistatic_stack_transition` | `export_html_report` |
 | Capacitor circuits (bridges, cubes, ladders) + floating/grounded batteries + switches + breakdown + coupled stacks | `CapacitiveNetworkProblem` | `solve_model` (`solve_capacitive_network`), `equivalent_capacitance_f`, `max_safe_terminal_voltage_v`, `switch_capacitive_network`, `quasistatic_network_transition` | `export_html_report` |
 | 1 grounded infinite plane or 2 facing parallel plates with 3D slab charges | `ElectrostaticProblem` + `ConductingPlane` | `solve_model` (`GroundedPlaneBackend` / `ParallelPlateBackend`), `force_energy` | — |
 | Fixed nonresponding charge distributions (point, uniform, sphere, shell, 3D ring, disk-axis, rod) | `PrescribedField` | `.potential_at(r)`, `.electric_field_at(r)` | — |
@@ -107,8 +108,8 @@ export_html_report(tr, "output/switched_stack.html")
 
 Do not hack around these regimes—report them as outside qualified scope:
 - Finite-resistance RC / RL / RLC continuous time-domain transients
-- Two or more non-concentric interacting responding spheres, or sphere-plus-plane image series
-- Cylindrical / coaxial conducting stacks and infinite line-charge boundary-value solvers
+- Two or more non-concentric interacting responding spheres, non-coaxial cylinders, or sphere-plus-plane image series
+- Off-axis infinite line charges inside or outside cylindrical conductors
 - Parallel side-by-side or partially inserted planar dielectric slabs with edge fringing
 - Constrained mechanical linkages (strings/pendulums, springs, pulleys, inclines, movable capacitor plates)
 - N-body mutual moving-charge Coulomb dynamics and arbitrary irregular 3D conductor shapes

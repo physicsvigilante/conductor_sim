@@ -7,12 +7,22 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from types import MappingProxyType
 
+from .cylindrical_stack import (
+    CylindricalStackProblem,
+    CylindricalStackSolution,
+    _solve_cylindrical_stack,
+)
 from .model import FixedNetCharge, FixedPotential, Grounded
 from .planar_stack import PlanarStackProblem, PlanarStackSolution, _solve_planar_stack
 from .solver import UnsupportedProblem
 from .spherical_conductor import _representable
 from .spherical_stack import SphericalStackProblem, SphericalStackSolution, _solve_spherical_stack
-from .stack_coupling import ConductorGroup, Floating, PlanarVoltageReference
+from .stack_coupling import (
+    ConductorGroup,
+    CylindricalVoltageReference,
+    Floating,
+    PlanarVoltageReference,
+)
 
 __all__ = [
     "TerminalTransfer",
@@ -22,8 +32,8 @@ __all__ = [
     "quasistatic_stack_transition",
 ]
 
-_Solution = SphericalStackSolution | PlanarStackSolution
-_Problem = SphericalStackProblem | PlanarStackProblem
+_Solution = SphericalStackSolution | PlanarStackSolution | CylindricalStackSolution
+_Problem = SphericalStackProblem | PlanarStackProblem | CylindricalStackProblem
 _ZERO = Fraction()
 
 
@@ -104,15 +114,16 @@ def _terminal_accounting(
 
 def switch_conductor_stack(
     before: _Solution, groups: tuple[ConductorGroup, ...], *,
-    voltage_reference: PlanarVoltageReference | None = None,
+    voltage_reference: PlanarVoltageReference | CylindricalVoltageReference | None = None,
 ) -> StackSwitchResult:
     """Reconnect a solved stack to ideal wires and constant-potential terminals.
 
     Floating groups conserve the sum of their members' initial charges.
     An explicit FixedNetCharge in a final group must match that conserved
-    charge. Use a planar voltage reference when all final groups float.
-    A Floating constraint in the returned problem derives its charge from this
-    switch's initial state. Use the returned solution as the next initial state.
+    charge. Use a PlanarVoltageReference or CylindricalVoltageReference when all
+    final groups float on a zero-exterior stack. A Floating constraint in the
+    returned problem derives its charge from this switch's initial state. Use
+    the returned solution as the next initial state.
 
     Positive supply work adds energy to the field system. Charge delivered to
     the terminals has the opposite sign to the stack's charge gain. The
@@ -127,11 +138,21 @@ def switch_conductor_stack(
         ids = before.problem.conductor_ids
         after = _solve_spherical_stack(replace(before.problem, groups=groups), before._state.charges)
     elif type(before) is PlanarStackSolution:
+        if voltage_reference is not None and type(voltage_reference) is not PlanarVoltageReference:
+            raise UnsupportedProblem("planar switching requires a PlanarVoltageReference")
         ids = before.problem.plate_ids
         problem = replace(before.problem, groups=groups, voltage_reference=voltage_reference)
         after = _solve_planar_stack(problem, before._state.charges)
+    elif type(before) is CylindricalStackSolution:
+        if voltage_reference is not None and type(voltage_reference) is not CylindricalVoltageReference:
+            raise UnsupportedProblem("cylindrical switching requires a CylindricalVoltageReference")
+        if before.has_axial_line_charge:
+            raise UnsupportedProblem("total field energy is undefined with an active axial line charge")
+        ids = before.problem.conductor_ids
+        problem = replace(before.problem, groups=groups, voltage_reference=voltage_reference)
+        after = _solve_cylindrical_stack(problem, before._state.charges)
     else:
-        raise UnsupportedProblem("switching requires a solved spherical or planar stack")
+        raise UnsupportedProblem("switching requires a solved spherical, planar, or cylindrical stack")
 
     delta, terminals, ground, fixed, work = _terminal_accounting(
         ids, groups, before._state.charges, after._state.charges
@@ -177,6 +198,25 @@ def _same_reversible_topology(
     return True
 
 
+def _conserved_fixed_group_indices(
+    before_groups: tuple[ConductorGroup, ...],
+    after_groups: tuple[ConductorGroup, ...],
+) -> frozenset[int]:
+    """Return after_groups indices whose FixedNetCharge matches before_groups identically."""
+    before_map = {frozenset(g.members): g.constraint for g in before_groups}
+    matched: list[int] = []
+    for idx, g in enumerate(after_groups):
+        c_after = g.constraint
+        c_before = before_map.get(frozenset(g.members))
+        if (
+            type(c_after) is FixedNetCharge
+            and type(c_before) is FixedNetCharge
+            and c_after.charge_c == c_before.charge_c
+        ):
+            matched.append(idx)
+    return frozenset(matched)
+
+
 def quasistatic_stack_transition(
     before: _Solution, after_problem: _Problem,
 ) -> QuasistaticTransitionResult:
@@ -186,6 +226,7 @@ def quasistatic_stack_transition(
     prescribed terminal voltages, and conserved floating-group charges (source-free).
     Energy balance: W_supply + W_external = Delta_U_field, with energy_residual_j == 0.0.
     """
+    idealization = "endpoint-capacitance-work (fringe-free; no partial lateral insertion 1D field claims)"
     if type(before) is SphericalStackSolution:
         if type(after_problem) is not SphericalStackProblem:
             raise UnsupportedProblem("spherical transition requires a SphericalStackProblem endpoint")
@@ -213,9 +254,27 @@ def quasistatic_stack_transition(
                 "terminal voltages; use switch_conductor_stack for switching"
             )
         ids = before.problem.plate_ids
-        after = _solve_planar_stack(after_problem, before._state.charges)
+        conserved = _conserved_fixed_group_indices(before.problem.groups, after_problem.groups)
+        after = _solve_planar_stack(after_problem, before._state.charges, conserved_fixed_groups=conserved)
+        idealization = "endpoint-capacitance-work (fringe-free; no partial lateral insertion 1D field claims)"
+    elif type(before) is CylindricalStackSolution:
+        if type(after_problem) is not CylindricalStackProblem:
+            raise UnsupportedProblem("cylindrical transition requires a CylindricalStackProblem endpoint")
+        if before.has_axial_line_charge or after_problem.axial_line_charge_c_per_m != 0.0:
+            raise UnsupportedProblem("quasi-static field energy ledger is undefined with an active axial line charge")
+        if before.problem.conductor_ids != after_problem.conductor_ids:
+            raise UnsupportedProblem("quasi-static transition requires matching conductor IDs")
+        if not _same_reversible_topology(before.problem.groups, after_problem.groups):
+            raise UnsupportedProblem(
+                "quasistatic_stack_transition requires unchanged electrical connections and constant "
+                "terminal voltages; use switch_conductor_stack for switching"
+            )
+        ids = before.problem.conductor_ids
+        conserved = _conserved_fixed_group_indices(before.problem.groups, after_problem.groups)
+        after = _solve_cylindrical_stack(after_problem, before._state.charges, conserved_fixed_groups=conserved)
+        idealization = "endpoint-capacitance-work (fringe-free coaxial cylindrical model)"
     else:
-        raise UnsupportedProblem("quasi-static transition requires a solved spherical or planar stack")
+        raise UnsupportedProblem("quasi-static transition requires a solved spherical, planar, or cylindrical stack")
 
     delta, terminals, ground, fixed, work = _terminal_accounting(
         ids, after_problem.groups, before._state.charges, after._state.charges
@@ -232,4 +291,5 @@ def quasistatic_stack_transition(
         _representable(external_work, "external work"),
         _representable(-external_work, "electrostatic work on agent"),
         0.0,
+        idealization=idealization,
     )

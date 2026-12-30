@@ -114,6 +114,9 @@ def test_composable_visuals_facade_preserves_exports_and_stays_modular():
         "sample_planar_stack_view",
         "render_planar_stack_html",
         "write_planar_stack_html",
+        "sample_cylindrical_stack_view",
+        "render_cylindrical_stack_html",
+        "write_cylindrical_stack_html",
     ]
     assert composable_visuals.__all__ == expected_public
     for name in expected_public:
