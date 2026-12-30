@@ -31,7 +31,7 @@ def scale(a: Vector3, factor: float) -> Vector3:
 
 
 def dot(a: Vector3, b: Vector3) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    return fsum((a[0] * b[0], a[1] * b[1], a[2] * b[2]))
 
 
 def dot_exact_sum(a: Vector3, b: Vector3) -> float:
@@ -51,9 +51,17 @@ def norm(a: Vector3) -> float:
 
 
 def unit(a: Vector3, label: str = "vector") -> Vector3:
-    if not (isfinite(a[0]) and isfinite(a[1]) and isfinite(a[2])):
+    x, y, z = a[0], a[1], a[2]
+    if not (isfinite(x) and isfinite(y) and isfinite(z)):
         raise ValueError(f"{label} must be finite and non-zero")
-    length = hypot(a[0], a[1], a[2])
-    if not isfinite(length) or length == 0.0:
+    max_abs = max(abs(x), abs(y), abs(z))
+    if max_abs == 0.0:
         raise ValueError(f"{label} must be finite and non-zero")
-    return (a[0] / length, a[1] / length, a[2] / length)
+    if max_abs < 1e-300:
+        s = float(1 << 100)
+        x, y, z = x * s, y * s, z * s
+    elif max_abs > 1e300:
+        s = 2.0 ** -100
+        x, y, z = x * s, y * s, z * s
+    length = hypot(x, y, z)
+    return (x / length, y / length, z / length)

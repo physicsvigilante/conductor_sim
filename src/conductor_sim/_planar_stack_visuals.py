@@ -10,6 +10,7 @@ from html import escape
 from itertools import islice
 import json
 from math import isfinite
+import os
 from pathlib import Path
 from typing import Iterable
 
@@ -747,10 +748,10 @@ def render_planar_stack_html(record: dict, *, title: str = "Planar Conductor Sta
 
 
 def write_planar_stack_html(
-    record: dict, path: str | Path, *, title: str = "Planar Conductor Stack (1D)"
+    record: dict, path: str | os.PathLike[str], *, title: str = "Planar Conductor Stack (1D)"
 ) -> Path:
     """Write a self-contained offline 1D planar-stack HTML+SVG file atomically."""
-    if not isinstance(path, (str, Path)):
-        raise TypeError("path must be a str or Path")
+    if not isinstance(path, (str, os.PathLike)) or not isinstance(os.fspath(path), str):
+        raise TypeError("path must be a str or os.PathLike[str]")
     text = render_planar_stack_html(record, title=title)
     return write_html_atomic(path, text)

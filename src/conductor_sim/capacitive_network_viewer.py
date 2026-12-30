@@ -6,6 +6,7 @@ from html import escape
 from itertools import islice
 import json
 from math import isfinite
+import os
 from pathlib import Path
 from typing import Iterable
 
@@ -391,10 +392,10 @@ def render_capacitive_network_html(record: dict, *, title: str = "Capacitive Net
 
 
 def write_capacitive_network_html(
-    record: dict, path: str | Path, *, title: str = "Capacitive Network Report"
+    record: dict, path: str | os.PathLike[str], *, title: str = "Capacitive Network Report"
 ) -> Path:
     """Write a self-contained offline capacitive-network HTML+SVG file atomically."""
-    if not isinstance(path, (str, Path)):
-        raise TypeError("path must be a str or Path")
+    if not isinstance(path, (str, os.PathLike)) or not isinstance(os.fspath(path), str):
+        raise TypeError("path must be a str or os.PathLike[str]")
     text = render_capacitive_network_html(record, title=title)
     return write_html_atomic(path, text)

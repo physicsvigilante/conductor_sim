@@ -45,10 +45,14 @@ def test_vec_primitives_identities_and_guards():
     # dot_exact_sum avoids catastrophic cancellation when terms cancel across large scales
     assert _vec.dot_exact_sum((1e16, 1.0, -1e16), (1.0, 1.0, 1.0)) == 1.0
 
+    # Subnormal and near-max finite vectors normalize accurately without underflow/overflow
+    u_sub = _vec.unit((5e-324, 5e-324, 0.0))
+    assert u_sub == pytest.approx((2.0 ** -0.5, 2.0 ** -0.5, 0.0), rel=1e-15)
+    u_huge = _vec.unit((1.5e308, 1.5e308, 1.5e308))
+    assert u_huge == pytest.approx((3.0 ** -0.5, 3.0 ** -0.5, 3.0 ** -0.5), rel=1e-15)
+
     with pytest.raises(ValueError):
         _vec.unit((0.0, 0.0, 0.0), "axis")
-    with pytest.raises(ValueError):
-        _vec.unit((1.5e308, 1.5e308, 1.5e308), "huge")
     with pytest.raises(ValueError):
         _vec.unit((float("inf"), 0.0, 0.0), "inf")
     with pytest.raises(ValueError):
@@ -73,6 +77,9 @@ def test_html_report_formatting_escaping_and_atomic_write(tmp_path: Path):
     huge_text = _html_report.fmt_fraction(Fraction(10**400))
     assert Decimal(huge_text).is_finite()
     assert Decimal(_html_report.fmt_fraction(Fraction(-(10**400)))).is_finite()
+    # Beyond Python's 4300-digit int-to-str conversion limit (uses bit_length)
+    ultra_text = _html_report.fmt_fraction(Fraction(10**5000))
+    assert ultra_text == "1e+5000"
     with pytest.raises(TypeError):
         _html_report.fmt_fraction(1.0)  # type: ignore[arg-type]
 
@@ -128,3 +135,81 @@ def test_test_charge_dataclasses_suppress_pytest_collection_without_mutating_fie
     for cls in (TestChargeMotionSpec, TestChargeSample, TestChargeEvent, TestChargeMotionResult):
         assert cls.__test__ is False
         assert "__test__" not in {f.name for f in fields(cls)}
+
+
+def test_sol_v1_dedup_reproducers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+    from conductor_sim import (
+        CapacitiveNetworkProblem,
+        CapacitorBranch,
+        ConductorGroup,
+        FixedPotential,
+        Grounded,
+        PlanarStackProblem,
+        VoltageSource,
+        sample_capacitive_network_view,
+        sample_planar_stack_view,
+        sweep_parameter,
+        write_capacitive_network_html,
+        write_parameter_sweep_html,
+        write_planar_stack_html,
+    )
+    from conductor_sim.geometry import SphereBoundary
+
+    # P2 #1: SphereBoundary.first_hit preserves compensated dot product on both Python 3.10 and 3.12
+    hit = SphereBoundary((0.0, 0.0, 0.0), 1.0).first_hit((0.02, 2.0, 0.1), (0.0, 1.0, 0.0))
+    assert hit is not None
+    assert isclose(hit, 1.0, rel_tol=1e-12)
+
+    # P2 #2: custom os.PathLike[str] accepted by planar, network, and sweep writers
+    class _CustomPath:
+        def __init__(self, target: Path):
+            self._target = str(target)
+
+        def __fspath__(self) -> str:
+            return self._target
+
+    planar_prob = PlanarStackProblem(
+        ("A", "B"),
+        (0.0, 0.01),
+        0.02,
+        (ConductorGroup(("A",), Grounded()), ConductorGroup(("B",), FixedPotential(10.0))),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+    )
+    p_out = write_planar_stack_html(sample_planar_stack_view(planar_prob), _CustomPath(tmp_path / "pl.html"))
+    assert p_out.exists()
+
+    net_prob = CapacitiveNetworkProblem(
+        capacitors=(CapacitorBranch("C1", "a", "gnd", 1e-6),),
+        sources=(VoltageSource("V1", "a", "gnd", 5.0),),
+        ground_nodes=("gnd",),
+    )
+    n_out = write_capacitive_network_html(sample_capacitive_network_view(net_prob), _CustomPath(tmp_path / "net.html"))
+    assert n_out.exists()
+
+    sw = sweep_parameter(lambda x: x, (0.0, 1.0), num_samples=5)
+    s_out = write_parameter_sweep_html(sw, _CustomPath(tmp_path / "sw.html"))
+    assert s_out.exists()
+
+    # P2 #3: long valid filename (249 chars) succeeds because temp file uses short fixed prefix
+    long_dir = tmp_path / "long"
+    long_dir.mkdir()
+    long_name = "x" * 244 + ".html"
+    long_target = Path(f"\\\\?\\{long_dir.resolve()}\\{long_name}") if os.name == "nt" else (long_dir / long_name)
+    out_long = write_parameter_sweep_html(sw, long_target)
+    assert out_long.exists()
+    assert list(long_dir.glob("*.tmp")) == []
+
+    # P2 #4: os.fdopen failure closes leaked fd and removes temp file without masking OSError
+    fail_dir = tmp_path / "fdopen_fail"
+    fail_dir.mkdir()
+
+    def _boom(*_args, **_kwargs):
+        raise OSError("simulated fdopen failure")
+
+    monkeypatch.setattr(os, "fdopen", _boom)
+    with pytest.raises(OSError, match="simulated fdopen failure"):
+        _html_report.write_html_atomic(fail_dir / "report.html", "<!doctype html>")
+    assert list(fail_dir.glob("*.tmp")) == []
+    assert not (fail_dir / "report.html").exists()

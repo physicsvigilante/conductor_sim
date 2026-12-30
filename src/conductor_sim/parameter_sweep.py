@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from html import escape
 from math import isfinite, nextafter, sqrt, ulp
+import os
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1129,12 +1130,12 @@ def render_parameter_sweep_html(
 
 def write_parameter_sweep_html(
     result: ParameterSweepResult,
-    path: str | Path,
+    path: str | os.PathLike[str],
     *,
     title: str | None = None,
 ) -> Path:
     """Render and write a standalone JS-off HTML+SVG parameter sweep report atomically."""
-    if not isinstance(path, (str, Path)):
-        raise TypeError("path must be a str or Path")
+    if not isinstance(path, (str, os.PathLike)) or not isinstance(os.fspath(path), str):
+        raise TypeError("path must be a str or os.PathLike[str]")
     html = render_parameter_sweep_html(result, title=title)
     return write_html_atomic(path, html)
