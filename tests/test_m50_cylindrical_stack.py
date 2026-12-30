@@ -1121,3 +1121,30 @@ class TestSolV4RegressionProbes:
         assert sol.conductor_result("a").net_charge_c == -(7 * u * 1.125)
         assert sol.conductor_result("b").net_charge_c == 0.0
         assert sol.gap_enclosed_charges_c == (0.0,)
+
+    def test_half_ulp_cavity_balance_is_order_invariant_and_preserves_authored_charges(self):
+        from math import ulp
+
+        # v6 P2: exact axial charge 10.5*u with two equal -5*u shells must allocate -5.25*u each,
+        # preserving (-5*u, -5*u) and identical gap charge regardless of group ordering.
+        u = ulp(0.0)
+        shells = (ConcentricConductor("a", 0.01, 0.02), ConcentricConductor("b", 0.03, 0.04))
+        groups = tuple(ConductorGroup((name,), FixedNetCharge(-5 * u)) for name in ("a", "b"))
+        sol_fwd = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, 1.5, groups, permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=7 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        sol_rev = solve_cylindrical_stack(
+            CylindricalStackProblem(
+                shells, 1.5, groups[::-1], permittivity_f_per_m=1e-12,
+                axial_line_charge_c_per_m=7 * u,
+                voltage_reference=CylindricalVoltageReference("b", 0.0),
+            )
+        )
+        assert tuple(c.net_charge_c for c in sol_fwd.conductor_results) == (-5 * u, -5 * u)
+        assert tuple(c.net_charge_c for c in sol_rev.conductor_results) == (-5 * u, -5 * u)
+        assert sol_fwd.gap_enclosed_charges_c == sol_rev.gap_enclosed_charges_c
+        assert sol_fwd.conductor_result("a").potential_v == sol_rev.conductor_result("a").potential_v

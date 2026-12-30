@@ -242,34 +242,6 @@ def _solve_coupling(
                     except OverflowError:
                         exact_rounded_cavity_balance = False
 
-                    if within_ulp_tol:
-                        large_groups = sorted(
-                            (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
-                            key=lambda idx: abs(targets[idx]),
-                            reverse=True,
-                        )
-                    elif exact_rounded_cavity_balance:
-                        large_groups = sorted(
-                            (idx for idx, q in targets.items() if abs(q) >= 2 * abs_res),
-                            key=lambda idx: abs(targets[idx]),
-                            reverse=True,
-                        )
-                    else:
-                        large_groups = []
-
-                    if not large_groups:
-                        if required_total == _ZERO:
-                            raise UnsupportedProblem(
-                                f"zero {stack_label} exterior displacement requires neutral total charge"
-                            )
-                        raise UnsupportedProblem(
-                            f"zero {stack_label} exterior displacement requires conductor charges "
-                            "to balance enclosed cavity charge"
-                        )
-                    # Absorb the tiny rounding residual only into a group whose magnitude is
-                    # overwhelmingly larger than the residual (never polluting zero-charge or
-                    # tiny-charge conductors), preferring the largest finite exact-binary64 candidate
-                    # so binary64 face-charge sums also balance to 0.0.
                     def _is_finite_f64(val: Fraction) -> bool:
                         try:
                             f = float(val)
@@ -283,13 +255,59 @@ def _solve_coupling(
                         except OverflowError:
                             return False
 
-                    finite_picks = [idx for idx in large_groups if _is_finite_f64(targets[idx] - residual)]
-                    pool = finite_picks if finite_picks else large_groups
-                    pick = next(
-                        (idx for idx in pool if _is_exact_f64(targets[idx] - residual)),
-                        pool[0],
-                    )
-                    targets[pick] -= residual
+                    if within_ulp_tol:
+                        large_groups = sorted(
+                            (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
+                            key=lambda idx: abs(targets[idx]),
+                            reverse=True,
+                        )
+                        if not large_groups:
+                            if required_total == _ZERO:
+                                raise UnsupportedProblem(
+                                    f"zero {stack_label} exterior displacement requires neutral total charge"
+                                )
+                            raise UnsupportedProblem(
+                                f"zero {stack_label} exterior displacement requires conductor charges "
+                                "to balance enclosed cavity charge"
+                            )
+                        # Absorb the tiny rounding residual only into a group whose magnitude is
+                        # overwhelmingly larger than the residual (never polluting zero-charge or
+                        # tiny-charge conductors), preferring the largest finite exact-binary64 candidate
+                        # so binary64 face-charge sums also balance to 0.0.
+                        finite_picks = [idx for idx in large_groups if _is_finite_f64(targets[idx] - residual)]
+                        pool = finite_picks if finite_picks else large_groups
+                        pick = next(
+                            (idx for idx in pool if _is_exact_f64(targets[idx] - residual)),
+                            pool[0],
+                        )
+                        targets[pick] -= residual
+                    elif exact_rounded_cavity_balance:
+                        # Distribute the <= 0.5 ULP cavity-balance rounding residual proportionally
+                        # by |q| across all eligible groups (order-invariant, preserves every
+                        # rounded authored charge, and never overflows binary64).
+                        elig = [
+                            idx for idx, q in targets.items()
+                            if abs(q) >= 2 * abs_res and _is_finite_f64(q - residual)
+                        ]
+                        if not elig:
+                            elig = [idx for idx, q in targets.items() if abs(q) >= 2 * abs_res]
+                        if not elig:
+                            raise UnsupportedProblem(
+                                f"zero {stack_label} exterior displacement requires conductor charges "
+                                "to balance enclosed cavity charge"
+                            )
+                        weight_sum = sum((abs(targets[idx]) for idx in elig), _ZERO)
+                        for idx in elig:
+                            targets[idx] -= residual * abs(targets[idx]) / weight_sum
+                    else:
+                        if required_total == _ZERO:
+                            raise UnsupportedProblem(
+                                f"zero {stack_label} exterior displacement requires neutral total charge"
+                            )
+                        raise UnsupportedProblem(
+                            f"zero {stack_label} exterior displacement requires conductor charges "
+                            "to balance enclosed cavity charge"
+                        )
             ref_id = (
                 reference.plate_id if type(reference) is PlanarVoltageReference
                 else (reference.conductor_id if type(reference) is CylindricalVoltageReference else None)
