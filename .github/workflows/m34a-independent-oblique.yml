@@ -11,6 +11,9 @@ on:
       - "docs/m34a.md"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   true-oblique-source-world-and-independent-SI:
     runs-on: ubuntu-latest
@@ -22,6 +25,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Identify exact source commit and Git tree under test
         run: |
           git rev-parse HEAD

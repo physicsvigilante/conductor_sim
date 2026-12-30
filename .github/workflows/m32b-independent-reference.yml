@@ -13,6 +13,9 @@ on:
       - ".github/workflows/m32b-independent-reference.yml"
       - "docs/m32b.md"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   native-certification-and-independent-uniform-reference:
     runs-on: ubuntu-latest
@@ -24,6 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Print actual native source commit/tree
         run: |
           git rev-parse HEAD

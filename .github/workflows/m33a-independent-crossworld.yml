@@ -12,6 +12,9 @@ on:
       - "docs/m33a.md"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   independently-computed-3d-newtonian-and-event-pairs:
     runs-on: ubuntu-latest
@@ -23,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
       - name: Pin actual candidate commit and source tree
         run: |
           git rev-parse HEAD

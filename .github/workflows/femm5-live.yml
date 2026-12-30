@@ -11,6 +11,9 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   femm5-conductor-physics:
     runs-on: ubuntu-24.04
@@ -26,6 +29,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: pyproject.toml
 
       - name: Fetch and verify pinned official FEMM 5 source
         shell: bash
@@ -80,11 +85,19 @@ jobs:
           FEMM5_BINDING: ${{ github.workspace }}/.femm-upstream/pyfemm/femm.py
         run: timeout --signal=TERM --kill-after=15s 180s python -m m6b.evaluate render two-positive-separated-sources --backend femm --resolution 21 --output live-visualization/m6b.html
 
+      - name: Install Playwright
+        run: python -m pip install 'playwright==1.57.0'
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-1.57.0
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install chromium
       - name: Chromium review of real FEMM two-electrode export
-        run: |
-          python -m pip install 'playwright==1.57.0'
-          python -m playwright install chromium
-          python tools/check_viewer.py live-visualization/parallel_plates.html --screenshot live-visualization/m12b.png > live-visualization/m12b-browser.json
+        run: python tools/check_viewer.py live-visualization/parallel_plates.html --screenshot live-visualization/m12b.png > live-visualization/m12b-browser.json
       - uses: actions/upload-artifact@v4
         with:
           name: femm-visualization
