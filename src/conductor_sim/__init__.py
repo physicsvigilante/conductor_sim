@@ -305,6 +305,19 @@ from .capacitive_network_viewer import (
     sample_capacitive_network_view,
     write_capacitive_network_html,
 )
+from .dipole_motion import DipoleMotionResult, DipoleMotionSpec, integrate_dipole_motion
+from .dipoles import DipoleModel, RigidDipole, observe_dipole
+from .structural_scenarios import NamedSource
+from .visualization import SliceSpec
+from .facade import (
+    describe_capabilities,
+    export_html_report,
+    find_capabilities,
+    llm_authoring_guide,
+    render_html_report,
+    solve_model,
+    summarize_result,
+)
 
 __all__ += [
     "DielectricInterfaceCharge", "DielectricLayer", "DielectricLayerField",
@@ -322,4 +335,8 @@ __all__ += [
     "solve_capacitive_network", "equivalent_capacitance_f", "max_safe_terminal_voltage_v",
     "switch_capacitive_network", "quasistatic_network_transition",
     "sample_capacitive_network_view", "render_capacitive_network_html", "write_capacitive_network_html",
+    "NamedSource", "RigidDipole", "DipoleModel", "observe_dipole",
+    "DipoleMotionSpec", "DipoleMotionResult", "integrate_dipole_motion", "SliceSpec",
+    "describe_capabilities", "find_capabilities", "llm_authoring_guide",
+    "solve_model", "summarize_result", "render_html_report", "export_html_report",
 ]

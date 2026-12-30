@@ -14,8 +14,14 @@ dependencies = []
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
+[project.scripts]
+conductor-sim = "conductor_sim.__main__:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+conductor_sim = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

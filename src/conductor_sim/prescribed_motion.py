@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from math import hypot, inf, isfinite, ulp
+from typing import ClassVar
 
 from ._motion_time import output_times
 from .model import PointCharge, Vector3
@@ -105,6 +106,10 @@ def _certify(spec):
 
 @dataclass(frozen=True, slots=True)
 class TestChargeMotionSpec:
+    """Specification for elapsed-time test-particle motion in a prescribed field."""
+
+    __test__: ClassVar[bool] = False
+
     field: PrescribedField
     particle: PointCharge
     mass_kg: float

@@ -6,6 +6,7 @@ from math import isfinite
 
 
 def render_html(bundle, *, title='Conductor simulation'):
+    """Render a standalone offline interactive HTML+SVG viewer for a visualization.v1 bundle."""
     if bundle.get('schema') != 'conductor_sim.visualization.v1' or not bundle.get('frames'):
         raise ValueError('expected a nonempty conductor_sim.visualization.v1 bundle')
     # Older v1 exports get safe display metadata without mutating their data.
