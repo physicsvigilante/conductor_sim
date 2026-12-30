@@ -8,9 +8,13 @@ import json
 from math import isfinite
 import os
 from pathlib import Path
-import tempfile
 from typing import Iterable
 
+from ._html_report import (
+    escape_json_for_script as _escape_json_for_script,
+    fmt_num as _fmt,
+    write_html_atomic,
+)
 from .capacitive_network import (
     CapacitiveNetworkProblem,
     CapacitiveNetworkSolution,
@@ -26,30 +30,6 @@ __all__ = [
     "render_capacitive_network_html",
     "write_capacitive_network_html",
 ]
-
-
-def _fmt(val: float | None, *, scale: float = 1.0) -> str:
-    if val is None:
-        return "n/a"
-    if type(val) not in (int, float) or not isfinite(val):
-        raise ValueError(f"expected finite numeric value, got {val!r}")
-    v = float(val) * scale
-    if not isfinite(v):
-        raise ValueError(f"scaled numeric value is nonfinite: {v!r}")
-    if abs(v) < 1e-300:
-        return "0"
-    return f"{v:.4g}"
-
-
-def _escape_json_for_script(payload: dict) -> str:
-    text = json.dumps(payload, allow_nan=False, separators=(",", ":"))
-    return (
-        text.replace("&", "\\u0026")
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("\u2028", "\\u2028")
-        .replace("\u2029", "\\u2029")
-    )
 
 
 def _state_record(label: str, sol: CapacitiveNetworkSolution) -> dict:
@@ -412,18 +392,10 @@ def render_capacitive_network_html(record: dict, *, title: str = "Capacitive Net
 
 
 def write_capacitive_network_html(
-    record: dict, path: str | Path, *, title: str = "Capacitive Network Report"
+    record: dict, path: str | os.PathLike[str], *, title: str = "Capacitive Network Report"
 ) -> Path:
     """Write a self-contained offline capacitive-network HTML+SVG file atomically."""
-    dest = Path(path)
+    if not isinstance(path, (str, os.PathLike)) or not isinstance(os.fspath(path), str):
+        raise TypeError("path must be a str or os.PathLike[str]")
     text = render_capacitive_network_html(record, title=title)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=dest.name + ".", suffix=".tmp", dir=dest.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            stream.write(text)
-        os.replace(tmp, dest)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-    return dest
+    return write_html_atomic(path, text)

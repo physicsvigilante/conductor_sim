@@ -1,0 +1,1017 @@
+"""Offline 2D slice visualization bridges for M42a-M44 spherical conductors and stacks.
+
+Internal module re-exported by ``conductor_sim.composable_visuals``.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict
+from fractions import Fraction
+from itertools import islice, zip_longest
+import json
+from math import cos, fsum, hypot, isfinite, pi, sin, sqrt
+from typing import Iterable
+
+from ._vec import cross as _cross
+from .geometry import SphereBoundary
+from .model import EPSILON_0, ORIGIN, Vector3, _position
+from .observables import force_energy
+from .potential_display import (
+    potential_colour_scale,
+    potential_interpolation,
+    potential_refinements,
+)
+from .solver import OutsideDomain, SingularField, UnsupportedProblem
+from .spherical_conductor import (
+    SphericalConductorProblem,
+    SphericalConductorSolution,
+    solve_spherical_conductor,
+)
+from .spherical_stack import (
+    SphericalStackProblem,
+    SphericalStackSolution,
+    solve_spherical_stack,
+)
+from .stack_switching import QuasistaticTransitionResult, StackSwitchResult
+from .visual_seeds import _progressive, distinct_pool
+from .visualization import (
+    SliceSpec,
+    SourceMask,
+    _finite,
+    contour_segments,
+    dot,
+    sub,
+    trace_field_line,
+    unit,
+)
+
+__all__ = [
+    "sample_spherical_conductor_sweep",
+    "sample_spherical_stack_sweep",
+]
+
+_NEAR_GUARD_MESSAGES = (
+    "unresolved near-wall position",
+    "unresolved near-source position",
+)
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_sweep_args(plane, resolution, line_steps, seeds, profile_samples):
+    if plane is not None and not isinstance(plane, SliceSpec):
+        raise TypeError("plane must be a SliceSpec or None")
+    if not _is_int(resolution) or not 9 <= resolution <= 201:
+        raise ValueError("resolution must be an integer in [9, 201]")
+    if not _is_int(line_steps) or not 1 <= line_steps <= 5000:
+        raise ValueError("line_steps must be an integer in [1, 5000]")
+    if not _is_int(profile_samples) or not 9 <= profile_samples <= 361:
+        raise ValueError("profile_samples must be an integer in [9, 361]")
+    if seeds is not None:
+        seed_list = tuple(islice(iter(seeds), 97))
+        if len(seed_list) > 96:
+            raise ValueError("at most 96 seed traces per frame")
+        return seed_list
+    return None
+
+
+def _coalesced_sites(sources) -> list[tuple[Vector3, float]]:
+    grouped: dict[Vector3, Fraction] = {}
+    for source in sources:
+        p = source.position_m
+        grouped[p] = grouped.get(p, Fraction()) + Fraction(source.charge_c)
+    return [(p, float(q)) for p, q in sorted(grouped.items()) if q != 0]
+
+
+def _choose_slice_axes(primary_vectors: list[Vector3], secondary_vectors: list[Vector3]) -> tuple[Vector3, Vector3]:
+    """Choose orthonormal (u, v) containing the dominant primary and transverse features."""
+    v_cand = max(primary_vectors, key=lambda vec: hypot(*vec), default=ORIGIN)
+    v = unit(v_cand) if hypot(*v_cand) > 0 else (0.0, 0.0, 1.0)
+    best_u: Vector3 | None = None
+    best_sin = 0.0
+    for vec in secondary_vectors:
+        norm_vec = hypot(*vec)
+        if norm_vec == 0.0:
+            continue
+        normal = _cross(v, vec)
+        sin_norm = hypot(*normal)
+        if sin_norm > 1e-12 * norm_vec and sin_norm > best_sin:
+            best_sin = sin_norm
+            best_u = _cross(normal, v)
+    if best_u is not None and hypot(*best_u) > 0.0:
+        u = unit(best_u)
+        u_orth = tuple(u[i] - dot(u, v) * v[i] for i in range(3))
+        if hypot(*u_orth) > 0.5:
+            u = unit(u_orth)
+            if abs(dot(u, v)) <= 1e-12:
+                return u, v
+    ref = (1.0, 0.0, 0.0) if abs(v[0]) < 0.9 else (0.0, 1.0, 0.0)
+    u = unit(_cross(_cross(v, ref), v))
+    u = unit(tuple(u[i] - dot(u, v) * v[i] for i in range(3)))
+    return u, v
+
+
+def _slice_plane_tol(plane: SliceSpec) -> float:
+    span = min(plane.x_range_m[1] - plane.x_range_m[0], plane.y_range_m[1] - plane.y_range_m[0])
+    return min(1e-10, 1e-9 * span)
+
+
+def _source_masks_for_spheres(
+    sites: list[tuple[Vector3, float]],
+    surfaces: list[tuple[Vector3, float]],
+    ref_radius_m: float,
+) -> tuple[SourceMask, ...]:
+    masks = []
+    for point, _ in sites:
+        clearances = [abs(hypot(*sub(point, center)) - radius) for center, radius in surfaces if radius > 0]
+        neighbours = [hypot(*sub(point, other)) for other, _ in sites if other != point]
+        min_clear = min(clearances, default=float("inf"))
+        min_neigh = min(neighbours, default=float("inf"))
+        size = min(ref_radius_m * 0.015, min_clear / 4.0, min_neigh / 4.0)
+        if not isfinite(size) or size <= 0.0:
+            size = max(ref_radius_m * 1e-4, 1e-12)
+        masks.append(SourceMask(point, size, "display-exclusion"))
+    return tuple(masks)
+
+
+class _VisualNearWallAdapter:
+    """Wrap a solver so M42a's 8-ULP unresolved-wall precision guard maps to SingularField."""
+
+    def __init__(self, solution):
+        self._solution = solution
+
+    def potential_at(self, point_m: Vector3) -> float:
+        try:
+            return self._solution.potential_at(point_m)
+        except UnsupportedProblem as exc:
+            if str(exc) in _NEAR_GUARD_MESSAGES:
+                raise SingularField(str(exc)) from exc
+            raise
+
+    def electric_field_at(self, point_m: Vector3) -> Vector3:
+        try:
+            return self._solution.electric_field_at(point_m)
+        except UnsupportedProblem as exc:
+            if str(exc) in _NEAR_GUARD_MESSAGES:
+                raise SingularField(str(exc)) from exc
+            raise
+
+
+class _ComposableContext:
+    """Duck-typed SamplingContext for composable spherical solvers."""
+
+    def __init__(
+        self,
+        *,
+        solution,
+        raw_solution,
+        backend: str,
+        masks: tuple[SourceMask, ...],
+        barrier_list: tuple[SphereBoundary, ...],
+        region_fn,
+        domain_center_m: Vector3,
+        notes: tuple[str, ...],
+        density_method: str,
+        conductor_results_method: str,
+    ):
+        self.solution = solution
+        self.raw_solution = raw_solution
+        self.backend = backend
+        self.masks = masks
+        self._barriers = barrier_list
+        self._region_fn = region_fn
+        self.domain_center_m = domain_center_m
+        self.domain_radius_m = None
+        self.domain_cylinder = None
+        self.notes = notes
+        self.density_method = density_method
+        self.conductor_results_method = conductor_results_method
+
+    def region(self, point: Vector3) -> str:
+        if any(hypot(*sub(point, m.center_m)) <= m.radius_m for m in self.masks):
+            return "source-mask"
+        return self._region_fn(point)
+
+    def barriers(self):
+        yield from self._barriers
+        for mask in self.masks:
+            yield SphereBoundary(mask.center_m, mask.radius_m, "source-mask")
+
+    def first_hit(self, a: Vector3, b: Vector3):
+        best = None
+        for barrier in self.barriers():
+            t = barrier.first_hit(a, b)
+            if t is not None and (best is None or t < best[0]):
+                best = (t, barrier.kind)
+        return best
+
+
+def _away_from_face(context: _ComposableContext, plane: SliceSpec, xy: tuple[float, float], normal_xy: tuple[float, float]):
+    if not plane.contains(xy) or context.region(plane.world(xy)) != "vacuum":
+        return None
+    try:
+        vector = _position(context.solution.electric_field_at(plane.world(xy)), "surface seed field")
+    except (SingularField, OutsideDomain):
+        return None
+    magnitude = hypot(*vector)
+    if magnitude <= 1e-8 or abs(dot(vector, plane.normal)) > 1e-7 * magnitude:
+        return None
+    component = dot(vector, plane.u) * normal_xy[0] + dot(vector, plane.v) * normal_xy[1]
+    return 1 if component >= 0 else -1
+
+
+def _spherical_seed_pool(
+    context: _ComposableContext,
+    plane: SliceSpec,
+    sites: list[tuple[Vector3, float]],
+    circle_faces: list[tuple[str, tuple[float, float], float, int]],
+    *,
+    background_e0: Vector3 | None = None,
+    limit: int = 96,
+):
+    """Progressive interleaved seed pool for spherical charges, walls, and optional uniform E0."""
+    span = min(plane.x_range_m[1] - plane.x_range_m[0], plane.y_range_m[1] - plane.y_range_m[0])
+    families: list[list[tuple[tuple[float, float], int, str]]] = []
+
+    def valid(xy: tuple[float, float]) -> bool:
+        return plane.contains(xy) and context.region(plane.world(xy)) == "vacuum"
+
+    plane_tol = _slice_plane_tol(plane)
+    for index, (position, charge) in enumerate(sites):
+        x, y, h = plane.project(position)
+        if abs(h) > plane_tol:
+            continue
+        if h != 0.0 and context.region(plane.world((x, y))) == "metal":
+            continue
+        radius = max((m.radius_m for m in context.masks if m.center_m == position), default=span * 0.002) * 1.4
+        group = []
+        for fraction in _progressive():
+            angle = 2.0 * pi * (fraction + 0.03125)
+            xy = (x + radius * cos(angle), y + radius * sin(angle))
+            if valid(xy):
+                group.append((xy, 1 if charge > 0 else -1, f"charge:{index}"))
+        families.append(group)
+
+    for face_label, (cx, cy), radius, sign in circle_faces:
+        if radius <= 0.0:
+            continue
+        offset = min(span * 0.002, radius * 0.01)
+        group = []
+        for fraction in _progressive():
+            angle = 2.0 * pi * (fraction + 0.03125)
+            normal = (sign * cos(angle), sign * sin(angle))
+            xy = (cx + (radius + sign * offset) * cos(angle), cy + (radius + sign * offset) * sin(angle))
+            direction = _away_from_face(context, plane, xy, normal)
+            if direction is not None:
+                group.append((xy, direction, f"face:{face_label}"))
+        families.append(group)
+
+    if background_e0 is not None:
+        eu = dot(background_e0, plane.u)
+        ev = dot(background_e0, plane.v)
+        en = dot(background_e0, plane.normal)
+        e_in = hypot(eu, ev)
+        if e_in > 1e-12 and abs(en) <= 1e-7 * hypot(e_in, en):
+            xlo, xhi = plane.x_range_m
+            ylo, yhi = plane.y_range_m
+            eps_x = 1e-3 * (xhi - xlo)
+            eps_y = 1e-3 * (yhi - ylo)
+            inflow_group = []
+            # Seed along the dominant upstream perimeter edge of the uniform field.
+            if abs(ev) >= abs(eu):
+                y_edge = (ylo + eps_y) if ev > 0 else (yhi - eps_y)
+                for fraction in _progressive(24):
+                    x_pt = xlo + (xhi - xlo) * (0.04 + 0.92 * fraction)
+                    xy = (x_pt, y_edge)
+                    if valid(xy):
+                        inflow_group.append((xy, 1, "background:inflow"))
+            else:
+                x_edge = (xlo + eps_x) if eu > 0 else (xhi - eps_x)
+                for fraction in _progressive(24):
+                    y_pt = ylo + (yhi - ylo) * (0.04 + 0.92 * fraction)
+                    xy = (x_edge, y_pt)
+                    if valid(xy):
+                        inflow_group.append((xy, 1, "background:inflow"))
+            if inflow_group:
+                families.append(inflow_group)
+
+    out = []
+    for row in zip_longest(*families):
+        for item in row:
+            if item is not None:
+                out.append(item)
+                if len(out) == limit:
+                    return out
+    return out
+
+
+def _sample_composable_frame(
+    context: _ComposableContext,
+    plane: SliceSpec,
+    *,
+    label: str,
+    geometry: list[dict],
+    sites: list[tuple[Vector3, float]],
+    conductor_results: list[dict],
+    profiles: list[dict],
+    circle_faces: list[tuple[str, tuple[float, float], float, int]],
+    background_e0: Vector3 | None = None,
+    seeds=None,
+    line_steps: int = 400,
+) -> dict:
+    """Build one standard conductor_sim.visualization.v1 frame for a composable solver."""
+    n = plane.resolution
+    xs = [plane.x_range_m[0] + i * (plane.x_range_m[1] - plane.x_range_m[0]) / (n - 1) for i in range(n)]
+    ys = [plane.y_range_m[0] + i * (plane.y_range_m[1] - plane.y_range_m[0]) / (n - 1) for i in range(n)]
+    grid = {"x_m": xs, "y_m": ys, "potential_v": [], "electric_field_v_per_m": [], "region": []}
+    for y in ys:
+        vv, ee, rr = [], [], []
+        for x in xs:
+            point = plane.world((x, y))
+            region = context.region(point)
+            if region in ("outside-domain", "source-mask"):
+                vv.append(None)
+                ee.append(None)
+            else:
+                try:
+                    potential = _finite(context.solution.potential_at(point), "potential")
+                except OutsideDomain:
+                    vv.append(None)
+                    ee.append(None)
+                    region = "outside-domain"
+                except SingularField:
+                    vv.append(None)
+                    ee.append(None)
+                    region = "surface"
+                else:
+                    vv.append(potential)
+                    try:
+                        vector = _position(context.solution.electric_field_at(point), "solver field")
+                        ee.append(vector)
+                    except SingularField:
+                        ee.append(None)
+                        region = "surface"
+                    except OutsideDomain:
+                        ee.append(None)
+            rr.append(region)
+        grid["potential_v"].append(vv)
+        grid["electric_field_v_per_m"].append(ee)
+        grid["region"].append(rr)
+
+    observed = sorted(abs(v) for row in grid["potential_v"] for v in row if v is not None)
+    clip = observed[int(0.95 * (len(observed) - 1))] if observed else 1.0
+    clip = clip if clip > 1e-12 else 1.0
+    low = max(-clip, min((v for row in grid["potential_v"] for v in row if v is not None), default=0.0))
+    high = min(clip, max((v for row in grid["potential_v"] for v in row if v is not None), default=0.0))
+    levels = [low + (min(high, clip) - low) * i / 11.0 for i in range(1, 11)] if high - low > 1e-10 else []
+
+    lines = []
+    terminations: dict[str, int] = {}
+    step = min(xs[1] - xs[0], ys[1] - ys[0]) * 0.2
+    automatic = seeds is None
+    if automatic:
+        pool = _spherical_seed_pool(
+            context, plane, sites, circle_faces, background_e0=background_e0, limit=96
+        )
+        seed_list = [(xy, direction) for xy, direction, _ in pool]
+    else:
+        pool = []
+        seed_list = list(seeds)
+
+    for seed_index, (xy, direction) in enumerate(seed_list):
+        line = trace_field_line(
+            context, plane, xy, direction=direction, step_m=step, max_steps=line_steps
+        )
+        terminations[line["termination"]] = terminations.get(line["termination"], 0) + 1
+        if len(line["points_m"]) > 1:
+            if automatic:
+                line["seed_family"] = pool[seed_index][2]
+            lines.append(line)
+    if automatic:
+        lines = distinct_pool(lines, plane)
+
+    charges = [
+        {"charge_c": q, "position_m": list(p), "slice_position_m": plane.project(p)}
+        for p, q in sites
+    ]
+    frame = {
+        "label": label,
+        "backend": context.backend,
+        "plane": {
+            "origin_m": plane.origin_m,
+            "u": plane.u,
+            "v": plane.v,
+            "x_range_m": plane.x_range_m,
+            "y_range_m": plane.y_range_m,
+            "resolution": plane.resolution,
+        },
+        "grid": grid,
+        "contours": contour_segments(grid, levels, context, plane),
+        "field_lines": lines,
+        "line_termination_counts": terminations,
+        "profiles": profiles,
+        "geometry": geometry,
+        "charges": charges,
+        "conductor_results": conductor_results,
+        "source_masks": [asdict(m) for m in context.masks],
+        "domain_radius_m": context.domain_radius_m,
+        "domain_cylinder": None,
+        "display_clip_v": clip,
+        "notes": list(context.notes) + [
+            "Colours interpolate stored potential; asinh scale is shared across states without percentile clipping.",
+            "Density changes reveal a nested precomputed trace pool; their count is not electric flux.",
+        ],
+        "density_method": context.density_method,
+        "conductor_results_method": context.conductor_results_method,
+        "field_line_pool": {
+            "kind": "progressive-families" if automatic else "authored",
+            "available": len(lines),
+            "seed_budget": 96,
+        },
+        "domain_center_m": context.domain_center_m,
+    }
+    frame["potential_interpolation"] = potential_interpolation(frame)
+    frame["potential_refinements"] = potential_refinements(context, plane, grid, context.masks)
+    for patch in frame["potential_refinements"]:
+        patch["potential_interpolation"] = potential_interpolation(dict(frame, grid=patch["grid"]))
+    return frame
+
+
+def _finalize_v1_bundle(frames: list[dict]) -> dict:
+    bundle = {
+        "schema": "conductor_sim.visualization.v1",
+        "units": {"length": "m", "potential": "V", "field": "V/m", "density": "C/m^2"},
+        "playback": "precomputed states; not browser-time numerical solving",
+        "color_limit_v": max(f["display_clip_v"] for f in frames),
+        "frames": frames,
+    }
+    bundle["potential_colour_scale"] = potential_colour_scale(frames)
+    json.dumps(bundle, allow_nan=False)
+    return bundle
+
+
+# ---------------------------------------------------------------------------
+# 1. M42a / M44 SphericalConductorSolution sweep
+# ---------------------------------------------------------------------------
+
+
+def _default_plane_for_spherical_conductor(
+    solutions: list[SphericalConductorSolution], resolution: int
+) -> SliceSpec:
+    first = solutions[0].problem
+    origin = first.center_m
+    primary: list[Vector3] = []
+    secondary: list[Vector3] = []
+    if first.background_field is not None and hypot(*first.background_field.electric_field_v_per_m) > 0:
+        primary.append(first.background_field.electric_field_v_per_m)
+    for sol in solutions:
+        prob = sol.problem
+        for cav in prob.cavities:
+            vec = sub(cav.center_m, origin)
+            secondary.append(vec)
+            if not primary:
+                primary.append(vec)
+        for pos, _ in _coalesced_sites(prob.sources):
+            vec = sub(pos, origin)
+            secondary.append(vec)
+            if not primary:
+                primary.append(vec)
+    u, v = _choose_slice_axes(primary, secondary)
+    reaches = [0.01]
+    for sol in solutions:
+        prob = sol.problem
+        reaches.append(hypot(*sub(prob.center_m, origin)) + prob.outer_radius_m)
+        for cav in prob.cavities:
+            reaches.append(hypot(*sub(cav.center_m, origin)) + cav.radius_m)
+        for pos, _ in _coalesced_sites(prob.sources):
+            reaches.append(hypot(*sub(pos, origin)))
+    extent = 1.55 * max(reaches)
+    return SliceSpec(origin, u, v, (-extent, extent), (-extent, extent), resolution)
+
+
+def sample_spherical_conductor_sweep(
+    cases: Iterable[tuple[str, SphericalConductorProblem | SphericalConductorSolution]],
+    *,
+    plane: SliceSpec | None = None,
+    resolution: int = 41,
+    line_steps: int = 400,
+    seeds=None,
+    profile_samples: int = 91,
+) -> dict:
+    """Sample 1..24 M42a/M44 spherical-conductor states into a ``visualization.v1`` bundle."""
+    seed_list = _validate_sweep_args(plane, resolution, line_steps, seeds, profile_samples)
+    raw_cases = list(islice(iter(cases), 25))
+    if not 1 <= len(raw_cases) <= 24:
+        raise ValueError("a sweep needs 1 to 24 cases")
+
+    resolved: list[tuple[str, SphericalConductorSolution]] = []
+    for entry in raw_cases:
+        if not isinstance(entry, tuple) or len(entry) != 2:
+            raise TypeError("each case must be a (label, problem_or_solution) tuple")
+        label, item = entry
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("frame label must be nonempty text")
+        if isinstance(item, SphericalConductorProblem):
+            sol = solve_spherical_conductor(item)
+        elif isinstance(item, SphericalConductorSolution):
+            sol = item
+        else:
+            raise TypeError("expected SphericalConductorProblem or SphericalConductorSolution")
+        resolved.append((label, sol))
+
+    active_plane = plane if plane is not None else _default_plane_for_spherical_conductor(
+        [sol for _, sol in resolved], resolution
+    )
+
+    frames = []
+    for label, sol in resolved:
+        prob = sol.problem
+        sites = _coalesced_sites(prob.sources)
+        surfaces = [(prob.center_m, prob.outer_radius_m)] + [
+            (cav.center_m, cav.radius_m) for cav in prob.cavities
+        ]
+        ref_r = min(r for _, r in surfaces)
+        masks = _source_masks_for_spheres(sites, surfaces, ref_r)
+        barriers = tuple(SphereBoundary(c, r, "surface") for c, r in surfaces)
+
+        def _region_fn(point: Vector3, _sol=sol) -> str:
+            try:
+                reg = _sol.region_at(point)
+            except UnsupportedProblem as exc:
+                if str(exc) in _NEAR_GUARD_MESSAGES:
+                    return "surface"
+                raise
+            if reg.kind in ("metal", "outer_wall", "cavity_wall"):
+                return "metal"
+            return "vacuum"
+
+        bg = prob.background_field
+        bg_e0 = bg.electric_field_v_per_m if bg is not None else None
+        method = (
+            "exact analytical Kelvin image + uniform-field conductor surface density"
+            if bg is not None
+            else "exact analytical Kelvin image multicavity surface density"
+        )
+        notes = [
+            "Analytical reference samples from SphericalConductorSolution (not FEMM output).",
+            "Field lines are geometry traces, not charge trajectories; line count is not flux.",
+            "Profiles follow great circles on sphere/cavity walls whose centers lie in the slice plane.",
+            "Small display-exclusion discs avoid ideal point singularities; they are not physical source radii.",
+        ]
+        if bg is not None:
+            ref_pt = bg.reference_point_m if bg.reference_point_m is not None else prob.center_m
+            notes.append(
+                f"Uniform background field E0 = {list(bg.electric_field_v_per_m)} V/m "
+                f"with affine gauge V_bg(x) = -E0·(x - {list(ref_pt)})."
+            )
+            notes.append("Point-charge force_energy is intentionally unsupported when a uniform background field is active.")
+        elif sites:
+            fe = force_energy(sol)
+            notes.append(
+                f"Interaction energy U_total = {fe.energy.total_j:.6g} J "
+                f"(direct {fe.energy.direct_j:.6g} J, induced {fe.energy.induced_j:.6g} J, "
+                f"background {fe.energy.background_j:.6g} J)."
+            )
+        if prob.cavities:
+            cav_summary = ", ".join(
+                f"{cid}: {sol.inner_surface_charge_c[cid] * 1e9:.4g} nC"
+                for cid in (c.cavity_id for c in prob.cavities)
+            )
+            notes.append(f"Sealed cavity inner-wall charges (Faraday shielded): {cav_summary}.")
+
+        context = _ComposableContext(
+            solution=_VisualNearWallAdapter(sol),
+            raw_solution=sol,
+            backend="SphericalConductorSolution",
+            masks=masks,
+            barrier_list=barriers,
+            region_fn=_region_fn,
+            domain_center_m=prob.center_m,
+            notes=tuple(notes),
+            density_method=method,
+            conductor_results_method="Exact analytical SphericalConductorSolution conductor totals.",
+        )
+
+        # Geometry and seed faces in slice coordinates
+        ox, oy, oh = active_plane.project(prob.center_m)
+        outer_vis = abs(oh) < prob.outer_radius_m
+        outer_r = sqrt(max(0.0, prob.outer_radius_m**2 - oh * oh)) if outer_vis else 0.0
+        circle_faces: list[tuple[str, tuple[float, float], float, int]] = []
+        if outer_vis and outer_r > 0.0:
+            circle_faces.append((f"{prob.conductor_id}:outer", (ox, oy), outer_r, 1))
+
+        if prob.cavities:
+            cav_shapes = []
+            for cav in prob.cavities:
+                cx, cy, ch = active_plane.project(cav.center_m)
+                cvis = outer_vis and abs(ch) < cav.radius_m
+                cr = sqrt(max(0.0, cav.radius_m**2 - ch * ch)) if cvis else 0.0
+                cav_shapes.append({
+                    "cavity_id": cav.cavity_id,
+                    "center_m": (cx, cy),
+                    "radius_m": cr,
+                    "visible": cvis,
+                })
+                if cvis and cr > 0.0:
+                    circle_faces.append((f"{prob.conductor_id}:cavity:{cav.cavity_id}", (cx, cy), cr, -1))
+            geometry = [{
+                "kind": "multicavity_sphere",
+                "name": prob.conductor_id,
+                "center_m": (ox, oy),
+                "outer_radius_m": outer_r,
+                "visible": outer_vis,
+                "cavities": cav_shapes,
+            }]
+        else:
+            geometry = [{
+                "kind": "sphere",
+                "name": prob.conductor_id,
+                "center_m": (ox, oy),
+                "inner_radius_m": 0.0,
+                "outer_radius_m": outer_r,
+                "visible": outer_vis,
+            }]
+
+        # Great-circle density profiles for walls whose center lies in the slice plane
+        angles = [pi * i / (profile_samples - 1) for i in range(profile_samples)]
+        profiles = []
+        if outer_vis and abs(oh) <= min(1e-10, 1e-9 * prob.outer_radius_m):
+            outer_vals = []
+            for theta in angles:
+                direction = tuple(
+                    cos(theta) * active_plane.v[i] + sin(theta) * active_plane.u[i] for i in range(3)
+                )
+                try:
+                    outer_vals.append(_finite(sol._outer_surface_density_direction(direction), "outer density"))
+                except SingularField:
+                    outer_vals.append(None)
+            profiles.append({
+                "conductor": prob.conductor_id,
+                "surface": "outer",
+                "theta_rad": angles,
+                "sigma_c_per_m2": outer_vals,
+                "method": method,
+            })
+        for cav in prob.cavities:
+            _, _, ch = active_plane.project(cav.center_m)
+            if outer_vis and abs(ch) < cav.radius_m and abs(ch) <= min(1e-10, 1e-9 * cav.radius_m):
+                cav_vals = []
+                for theta in angles:
+                    direction = tuple(
+                        cos(theta) * active_plane.v[i] + sin(theta) * active_plane.u[i] for i in range(3)
+                    )
+                    try:
+                        cav_vals.append(
+                            _finite(sol._cavity_surface_density_direction(cav.cavity_id, direction), "cavity density")
+                        )
+                    except SingularField:
+                        cav_vals.append(None)
+                profiles.append({
+                    "conductor": prob.conductor_id,
+                    "surface": f"cavity:{cav.cavity_id}",
+                    "theta_rad": angles,
+                    "sigma_c_per_m2": cav_vals,
+                    "method": method,
+                })
+
+        conductor_results = [asdict(c) for c in sol.conductor_results]
+
+        frames.append(_sample_composable_frame(
+            context,
+            active_plane,
+            label=label,
+            geometry=geometry,
+            sites=sites,
+            conductor_results=conductor_results,
+            profiles=profiles,
+            circle_faces=circle_faces,
+            background_e0=bg_e0,
+            seeds=seed_list,
+            line_steps=line_steps,
+        ))
+
+    return _finalize_v1_bundle(frames)
+
+
+# ---------------------------------------------------------------------------
+# 2. M42b / M43 SphericalStackSolution sweep & transition visual
+# ---------------------------------------------------------------------------
+
+
+def _default_plane_for_spherical_stack(
+    solutions: list[SphericalStackSolution], resolution: int
+) -> SliceSpec:
+    first = solutions[0].problem
+    origin = first.center_m
+    primary: list[Vector3] = []
+    secondary: list[Vector3] = []
+    for sol in solutions:
+        for pos, _ in _coalesced_sites(sol.problem.sources):
+            vec = sub(pos, origin)
+            secondary.append(vec)
+            if not primary:
+                primary.append(vec)
+    u, v = _choose_slice_axes(primary, secondary)
+    reaches = [0.01]
+    for sol in solutions:
+        prob = sol.problem
+        offset = hypot(*sub(prob.center_m, origin))
+        reaches.append(offset + prob.conductors[-1].outer_radius_m)
+        if sol._exterior_sublayers:
+            reaches.append(offset + float(sol._exterior_sublayers[-1][1]))
+        for pos, _ in _coalesced_sites(prob.sources):
+            reaches.append(hypot(*sub(pos, origin)))
+    extent = 1.55 * max(reaches)
+    return SliceSpec(origin, u, v, (-extent, extent), (-extent, extent), resolution)
+
+
+def _spherical_stack_face_density(
+    sol: SphericalStackSolution, conductor_index: int, face: str, direction: Vector3
+) -> float:
+    """Exact free surface charge density along unit direction on a spherical stack face."""
+    prob = sol.problem
+    cond = prob.conductors[conductor_index]
+    cr = sol.conductor_results[conductor_index]
+    if face == "inner":
+        r = cond.inner_radius_m
+        if conductor_index == 0 and sol._cavity is not None and sol._cavity.sites:
+            r_frac = Fraction(r)
+            r_sq = r_frac * r_frac
+            four_pi_a = 4.0 * pi * r
+            terms = []
+            for site in sol._cavity.sites:
+                radial_ex = tuple(
+                    Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
+                )
+                sep = hypot(*(float(r_frac * Fraction(direction[i]) - radial_ex[i]) for i in range(3)))
+                if sep == 0.0:
+                    raise SingularField("surface density is singular at a wall source")
+                a2_minus_d2 = float(r_sq - sum((x * x for x in radial_ex), Fraction()))
+                terms.append(-site.charge_c * a2_minus_d2 / (four_pi_a * sep**3))
+            return fsum(terms)
+        return cr.inner_surface_charge_c / (4.0 * pi * r * r)
+
+    r = cond.outer_radius_m
+    if (
+        conductor_index == len(prob.conductors) - 1
+        and not sol._exterior_sublayers
+        and sol._exterior.sites
+    ):
+        r_frac = Fraction(r)
+        r_sq = r_frac * r_frac
+        four_pi_r = 4.0 * pi * r
+        terms = [prob.permittivity_f_per_m * cr.potential_v / r]
+        for site in sol._exterior.sites:
+            radial_ex = tuple(
+                Fraction(site.position_m[i]) - Fraction(prob.center_m[i]) for i in range(3)
+            )
+            sep = hypot(*(float(r_frac * Fraction(direction[i]) - radial_ex[i]) for i in range(3)))
+            if sep == 0.0:
+                raise SingularField("surface density is singular at a wall source")
+            d2_minus_r2 = float(sum((x * x for x in radial_ex), Fraction()) - r_sq)
+            terms.append(-site.charge_c * d2_minus_r2 / (four_pi_r * sep**3))
+        return fsum(terms)
+    return cr.outer_surface_charge_c / (4.0 * pi * r * r)
+
+
+def _transition_notes(transition: StackSwitchResult | QuasistaticTransitionResult) -> list[str]:
+    kind = "Quasi-static reversible transition" if isinstance(transition, QuasistaticTransitionResult) else "Ideal switch transition"
+    dq = ", ".join(f"{name}: {val * 1e9:+.4g} nC" for name, val in transition.delta_q_c.items())
+    notes = [
+        f"{kind} ledger: ΔQ = [{dq}].",
+        (
+            f"Terminal transfers: Q_ground = {transition.charge_delivered_to_ground_c * 1e9:.4g} nC, "
+            f"Q_supplies = {transition.charge_delivered_to_fixed_potential_supplies_c * 1e9:.4g} nC."
+        ),
+        (
+            f"Field energy: U_initial = {transition.initial_field_energy_j:.6g} J, "
+            f"U_final = {transition.final_field_energy_j:.6g} J, "
+            f"ΔU = {transition.delta_field_energy_j:.6g} J; "
+            f"W_supply = {transition.supply_work_j:.6g} J, "
+            f"W_external = {transition.external_work_j:.6g} J, "
+            f"residual = {transition.energy_residual_j:.6g} J."
+        ),
+    ]
+    if isinstance(transition, QuasistaticTransitionResult):
+        notes.append(
+            f"Electrostatic work on agent = {transition.electrostatic_work_on_agent_j:.6g} J "
+            f"({transition.idealization})."
+        )
+    return notes
+
+
+def sample_spherical_stack_sweep(
+    cases_or_transition: (
+        StackSwitchResult
+        | QuasistaticTransitionResult
+        | Iterable[tuple[str, SphericalStackProblem | SphericalStackSolution]]
+    ),
+    *,
+    plane: SliceSpec | None = None,
+    resolution: int = 41,
+    line_steps: int = 400,
+    seeds=None,
+    profile_samples: int = 91,
+) -> dict:
+    """Sample 1..24 M42b/M43 spherical-stack states (or a spherical transition) into ``visualization.v1``."""
+    seed_list = _validate_sweep_args(plane, resolution, line_steps, seeds, profile_samples)
+    transition_notes: list[str] = []
+
+    if isinstance(cases_or_transition, (StackSwitchResult, QuasistaticTransitionResult)):
+        if not isinstance(cases_or_transition.before, SphericalStackSolution) or not isinstance(
+            cases_or_transition.after, SphericalStackSolution
+        ):
+            raise UnsupportedProblem(
+                "sample_spherical_stack_sweep requires a spherical transition; "
+                "use sample_planar_stack_view for planar transitions"
+            )
+        resolved = [("Before", cases_or_transition.before), ("After", cases_or_transition.after)]
+        transition_notes = _transition_notes(cases_or_transition)
+    else:
+        raw_cases = list(islice(iter(cases_or_transition), 25))
+        if not 1 <= len(raw_cases) <= 24:
+            raise ValueError("a sweep needs 1 to 24 cases")
+        resolved = []
+        for entry in raw_cases:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise TypeError("each case must be a (label, problem_or_solution) tuple")
+            label, item = entry
+            if not isinstance(label, str) or not label.strip():
+                raise ValueError("frame label must be nonempty text")
+            if isinstance(item, SphericalStackProblem):
+                sol = solve_spherical_stack(item)
+            elif isinstance(item, SphericalStackSolution):
+                sol = item
+            else:
+                raise TypeError("expected SphericalStackProblem or SphericalStackSolution")
+            resolved.append((label, sol))
+
+    for label, sol in resolved:
+        if any(sol._annulus_sites):
+            raise UnsupportedProblem(
+                f"state {label!r} contains active point charges inside an annulus; "
+                "local field sampling in a charged annulus is unsupported"
+            )
+
+    active_plane = plane if plane is not None else _default_plane_for_spherical_stack(
+        [sol for _, sol in resolved], resolution
+    )
+
+    frames = []
+    for label, sol in resolved:
+        prob = sol.problem
+        sites = _coalesced_sites(prob.sources)
+        radii: list[float] = []
+        for cond in prob.conductors:
+            if cond.inner_radius_m > 0.0:
+                radii.append(cond.inner_radius_m)
+            if cond.outer_radius_m != cond.inner_radius_m:
+                radii.append(cond.outer_radius_m)
+        surfaces = [(prob.center_m, r) for r in radii]
+        ref_r = min(radii)
+        masks = _source_masks_for_spheres(sites, surfaces, ref_r)
+        barriers = tuple(SphereBoundary(prob.center_m, r, "surface") for r in radii)
+
+        def _region_fn(point: Vector3, _sol=sol) -> str:
+            reg = _sol.region_at(point)
+            if reg.kind in ("metal", "inner_wall", "outer_wall", "thin_wall"):
+                return "metal"
+            return "vacuum"
+
+        notes = [
+            "Analytical reference samples from SphericalStackSolution (not FEMM output).",
+            "Field lines are geometry traces, not charge trajectories; line count is not flux.",
+            "Dashed teal circles mark concentric dielectric permittivity interfaces (V continuous; E jumps by kappa ratio).",
+            "Small display-exclusion discs avoid ideal point singularities; they are not physical source radii.",
+        ]
+        if sol.field_energy_j is not None:
+            notes.append(f"Source-free electrostatic field energy U = {sol.field_energy_j:.6g} J.")
+        if sol.dielectric_interfaces:
+            jump_ifaces = [d for d in sol.dielectric_interfaces if d.kind == "dielectric_interface"]
+            if jump_ifaces:
+                iface_summary = "; ".join(
+                    f"r={d.coordinate_m:g} m (κ:{d.left_kappa:g}→{d.right_kappa:g}, "
+                    f"σ_b={d.sigma_bound_c_per_m2 * 1e9:.4g} nC/m², Q_b={d.total_bound_charge_c * 1e9:.4g} nC)"
+                    for d in jump_ifaces
+                )
+                notes.append(f"Dielectric interfaces: {iface_summary}.")
+            bound_cond = [d for d in sol.dielectric_interfaces if d.kind != "dielectric_interface"]
+            if bound_cond:
+                notes.append(
+                    f"Bound dielectric charges on conductor walls recorded ({len(bound_cond)} interfaces); "
+                    "conductor table reports free charges."
+                )
+        notes.extend(transition_notes)
+
+        density_method = "exact analytical spherical-stack free surface density (Kelvin or uniform radial)"
+        context = _ComposableContext(
+            solution=sol,
+            raw_solution=sol,
+            backend="SphericalStackSolution",
+            masks=masks,
+            barrier_list=barriers,
+            region_fn=_region_fn,
+            domain_center_m=prob.center_m,
+            notes=tuple(notes),
+            density_method=density_method,
+            conductor_results_method="Exact analytical SphericalStackSolution free conductor totals.",
+        )
+
+        cx, cy, ch = active_plane.project(prob.center_m)
+        geometry: list[dict] = []
+        circle_faces: list[tuple[str, tuple[float, float], float, int]] = []
+        for cond in prob.conductors:
+            if cond.inner_radius_m == cond.outer_radius_m:
+                vis = abs(ch) < cond.outer_radius_m
+                r_sl = sqrt(max(0.0, cond.outer_radius_m**2 - ch * ch)) if vis else 0.0
+                geometry.append({
+                    "kind": "thin_sphere",
+                    "name": cond.conductor_id,
+                    "center_m": (cx, cy),
+                    "radius_m": r_sl,
+                    "visible": vis,
+                })
+                if vis and r_sl > 0.0:
+                    circle_faces.append((f"{cond.conductor_id}:inner", (cx, cy), r_sl, -1))
+                    circle_faces.append((f"{cond.conductor_id}:outer", (cx, cy), r_sl, 1))
+            else:
+                vis = abs(ch) < cond.outer_radius_m
+                r_out = sqrt(max(0.0, cond.outer_radius_m**2 - ch * ch)) if vis else 0.0
+                r_in = (
+                    sqrt(max(0.0, cond.inner_radius_m**2 - ch * ch))
+                    if (cond.inner_radius_m > 0.0 and abs(ch) < cond.inner_radius_m)
+                    else 0.0
+                )
+                geometry.append({
+                    "kind": "sphere",
+                    "name": cond.conductor_id,
+                    "center_m": (cx, cy),
+                    "inner_radius_m": r_in,
+                    "outer_radius_m": r_out,
+                    "visible": vis,
+                })
+                if vis and r_in > 0.0:
+                    circle_faces.append((f"{cond.conductor_id}:inner", (cx, cy), r_in, -1))
+                if vis and r_out > 0.0:
+                    circle_faces.append((f"{cond.conductor_id}:outer", (cx, cy), r_out, 1))
+
+        for iface in sol.dielectric_interfaces:
+            if iface.kind != "dielectric_interface" or iface.left_kappa == iface.right_kappa:
+                continue
+            r_if = iface.coordinate_m
+            vis = abs(ch) < r_if
+            r_sl = sqrt(max(0.0, r_if * r_if - ch * ch)) if vis else 0.0
+            geometry.append({
+                "kind": "dielectric_interface",
+                "name": f"{iface.region}:{iface.gap_index if iface.gap_index is not None else 'ext'}:r={r_if:g}",
+                "center_m": (cx, cy),
+                "radius_m": r_sl,
+                "left_kappa": iface.left_kappa,
+                "right_kappa": iface.right_kappa,
+                "visible": vis,
+            })
+
+        angles = [pi * i / (profile_samples - 1) for i in range(profile_samples)]
+        profiles = []
+        for idx, cond in enumerate(prob.conductors):
+            faces = ("outer",) if cond.inner_radius_m == 0.0 else ("inner", "outer")
+            for face in faces:
+                face_r = cond.inner_radius_m if face == "inner" else cond.outer_radius_m
+                if not (abs(ch) < face_r and abs(ch) <= min(1e-10, 1e-9 * face_r)):
+                    continue
+                vals = []
+                for theta in angles:
+                    direction = tuple(
+                        cos(theta) * active_plane.v[i] + sin(theta) * active_plane.u[i]
+                        for i in range(3)
+                    )
+                    try:
+                        vals.append(
+                            _finite(_spherical_stack_face_density(sol, idx, face, direction), "surface density")
+                        )
+                    except SingularField:
+                        vals.append(None)
+                profiles.append({
+                    "conductor": cond.conductor_id,
+                    "surface": face,
+                    "theta_rad": angles,
+                    "sigma_c_per_m2": vals,
+                    "method": density_method,
+                })
+
+        conductor_results = [asdict(c) for c in sol.conductor_results]
+        frames.append(_sample_composable_frame(
+            context,
+            active_plane,
+            label=label,
+            geometry=geometry,
+            sites=sites,
+            conductor_results=conductor_results,
+            profiles=profiles,
+            circle_faces=circle_faces,
+            seeds=seed_list,
+            line_steps=line_steps,
+        ))
+
+    return _finalize_v1_bundle(frames)
