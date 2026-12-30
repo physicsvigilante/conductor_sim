@@ -806,6 +806,8 @@ def max_safe_coaxial_voltage_v(
         layer_breakdown_fields_v_per_m=problem.layer_breakdown_fields_v_per_m,
     )
     verify_sol = _solve_cylindrical_stack(verify_prob)
+    _ = verify_sol.field_energy_j
+    _ = verify_sol.field_energy_per_length_j_per_m
     if verify_sol.breakdown_violations:
         raise UnsupportedProblem("maximum safe coaxial voltage could not be certified without breakdown")
     return v_float

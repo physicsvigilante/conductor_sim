@@ -844,3 +844,98 @@ class TestSolV1RegressionProbes:
         tiny_prof = sample_cylindrical_stack_view(tiny_sol)["states"][0]["profile"]
         for r_val, e_val in zip(tiny_prof["r_m"], tiny_prof["electric_field_v_per_m"]):
             assert not (r_val == 0.0 and e_val is not None)
+
+
+class TestSolV2RegressionProbes:
+    def test_network_safe_voltage_respects_declared_first_terminal_ground(self):
+        # v2 P1: grounding A (the first query terminal) underflows intermediate node M, so safe voltage must refuse
+        coax = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", nextafter(1.0, float("inf")), 2.0)),
+            1e300,
+            (ConductorGroup(("a",), Grounded()), ConductorGroup(("b",), Grounded())),
+        )
+        net_a_gnd = CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("coax", coax, {"a": "A", "b": "M"}),),
+            capacitors=(CapacitorBranch("lump", "M", "B", 1e-20, breakdown_voltage_v=1.0),),
+            ground_nodes=("A",),
+        )
+        with pytest.raises(UnsupportedProblem):
+            max_safe_terminal_voltage_v(net_a_gnd, "A", "B")
+
+        # With B grounded, the same network solves cleanly at 1.0 V
+        net_b_gnd = replace(net_a_gnd, ground_nodes=("B",))
+        v_safe = max_safe_terminal_voltage_v(net_b_gnd, "A", "B")
+        assert v_safe == 1.0
+        sol_b = solve_model(replace(net_b_gnd, sources=(VoltageSource("src", "A", "B", v_safe),)))
+        assert sol_b.breakdown_violations == ()
+
+    def test_neutrality_reconciliation_never_reverses_tiny_charge(self):
+        # v2 P2 #2: (1e-40, 1e-9, -nextafter(1e-9, 0)) must keep 1e-40 positive on both coax and planar stacks
+        from conductor_sim import PlanarStackProblem
+
+        coax = CylindricalStackProblem(
+            (
+                ConcentricConductor("a", 0.0, 1.0),
+                ConcentricConductor("b", 2.0, 2.0),
+                ConcentricConductor("c", 3.0, 3.0),
+            ),
+            1.0,
+            (
+                ConductorGroup(("a",), FixedNetCharge(1e-40)),
+                ConductorGroup(("b",), FixedNetCharge(1e-9)),
+                ConductorGroup(("c",), FixedNetCharge(-nextafter(1e-9, 0.0))),
+            ),
+            voltage_reference=CylindricalVoltageReference("b", 0.0),
+        )
+        sol_c = solve_cylindrical_stack(coax)
+        assert sol_c.conductor_result("a").net_charge_c == 1e-40
+        assert sol_c.electric_field_at(1.5) > 0.0
+
+        planar = PlanarStackProblem(
+            ("a", "b", "c"),
+            (0.0, 1.0, 2.0),
+            1.0,
+            (
+                ConductorGroup(("a",), FixedNetCharge(1e-40)),
+                ConductorGroup(("b",), FixedNetCharge(1e-9)),
+                ConductorGroup(("c",), FixedNetCharge(-nextafter(1e-9, 0.0))),
+            ),
+            d_left_c_per_m2=0.0,
+            d_right_c_per_m2=0.0,
+            voltage_reference=PlanarVoltageReference("b", 0.0),
+        )
+        sol_p = solve_model(planar)
+        assert sol_p.plate_results[0].net_charge_c == 1e-40
+        assert sol_p.electric_field_at(0.5) > 0.0
+
+    def test_standalone_safe_voltage_verifies_field_energy_representability(self):
+        # v2 P2 #3: energy overflow (1e160 V/m) and underflow (1e-160 V/m) must both be refused
+        for rating in (1e160, 1e-160):
+            stack = CylindricalStackProblem(
+                (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+                1.0,
+                (ConductorGroup(("a",), FixedPotential(1.0)), ConductorGroup(("b",), Grounded())),
+                breakdown_field_v_per_m=rating,
+            )
+            with pytest.raises(UnsupportedProblem):
+                max_safe_coaxial_voltage_v(stack, "a", "b")
+
+    def test_report_rejects_deleted_exceeds_breakdown_and_out_of_range_discontinuity(self):
+        from copy import deepcopy
+
+        stack = CylindricalStackProblem(
+            (ConcentricConductor("a", 0.0, 1.0), ConcentricConductor("b", 2.0, 2.0)),
+            1.0,
+            (ConductorGroup(("a",), FixedPotential(1.0)), ConductorGroup(("b",), Grounded())),
+            breakdown_field_v_per_m=1.0,
+        )
+        rec = sample_cylindrical_stack_view(stack)
+        deleted_flag = deepcopy(rec)
+        del deleted_flag["states"][0]["gap_layers"][0]["exceeds_breakdown"]
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(deleted_flag)
+
+        huge_disc = deepcopy(rec)
+        huge_disc["states"][0]["profile"]["discontinuities"].append({"r_m": sys.float_info.max})
+        with pytest.raises(ValueError):
+            render_cylindrical_stack_html(huge_disc)

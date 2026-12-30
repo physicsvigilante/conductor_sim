@@ -412,8 +412,9 @@ def _svg_radial_plot(
     pw, ph = w - ml - mr, h - mt - mb
     max_f = Fraction(sys.float_info.max)
 
-    r_min_f = Fraction(min(r_vals)) if r_vals else Fraction(0)
-    r_max_f = Fraction(max(r_vals)) if r_vals else Fraction(1)
+    r_candidates = list(r_vals) + [float(d["r_m"]) for d in discontinuities]
+    r_min_f = Fraction(min(r_candidates)) if r_candidates else Fraction(0)
+    r_max_f = Fraction(max(r_candidates)) if r_candidates else Fraction(1)
     if r_max_f <= r_min_f:
         r_max_f = min(r_min_f + 1, max_f)
         if r_max_f <= r_min_f:
@@ -562,8 +563,14 @@ def _validate_cylindrical_state_record(state: object) -> None:
         _require_finite_num(lf.get("r_inner_m"), "gap_layer.r_inner_m")
         _require_finite_num(lf.get("r_outer_m"), "gap_layer.r_outer_m", positive=True)
         _require_finite_num(lf.get("relative_permittivity"), "gap_layer.relative_permittivity", positive=True)
-        if "exceeds_breakdown" in lf and not isinstance(lf["exceeds_breakdown"], bool):
-            raise ValueError("gap_layer.exceeds_breakdown must be a bool")
+        if "exceeds_breakdown" not in lf or not isinstance(lf["exceeds_breakdown"], bool):
+            raise ValueError("gap_layer.exceeds_breakdown must be an explicit bool")
+    if "breakdown_violations" in state:
+        bvs = state["breakdown_violations"]
+        if not isinstance(bvs, list) or not all(isinstance(v, str) for v in bvs):
+            raise ValueError("state.breakdown_violations must be a list of strings")
+        if bool(bvs) != any(lf["exceeds_breakdown"] for lf in gap_layers):
+            raise ValueError("state.breakdown_violations is inconsistent with gap_layers exceeds_breakdown flags")
 
     prof = state.get("profile")
     if not isinstance(prof, dict):
@@ -576,17 +583,21 @@ def _validate_cylindrical_state_record(state: object) -> None:
         raise ValueError("profile r_m, potential_v, electric_field_v_per_m, and discontinuities must be lists")
     if not (len(r_m) == len(pot) == len(efield)):
         raise ValueError("profile r_m, potential_v, and electric_field_v_per_m must have equal length")
-    for rv in r_m:
-        _require_finite_num(rv, "profile.r_m")
+    r_clean = [_require_finite_num(rv, "profile.r_m") for rv in r_m]
+    if any(rv < 0.0 for rv in r_clean):
+        raise ValueError("profile.r_m entries must be >= 0")
     for vv in pot:
         _require_finite_num(vv, "profile.potential_v")
     for ev in efield:
         if ev is not None:
             _require_finite_num(ev, "profile.electric_field_v_per_m")
+    r_hi_limit = max(r_clean) if r_clean else None
     for d in discs:
         if not isinstance(d, dict):
             raise ValueError("profile discontinuity entry must be a dict")
-        _require_finite_num(d.get("r_m"), "discontinuity.r_m")
+        d_r = _require_finite_num(d.get("r_m"), "discontinuity.r_m")
+        if d_r < 0.0 or (r_hi_limit is not None and d_r > r_hi_limit):
+            raise ValueError("discontinuity.r_m lies outside plotted radial range")
 
 
 def render_cylindrical_stack_html(record: dict, *, title: str | None = None) -> str:

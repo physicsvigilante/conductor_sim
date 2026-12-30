@@ -232,15 +232,24 @@ def _solve_coupling(
                             f"zero {stack_label} exterior displacement requires conductor charges "
                             "to balance enclosed cavity charge"
                         )
-                    # Absorb the tiny rounding residual into a nonzero group with finest ULP
-                    # resolution (never polluting a zero-charge gauge conductor), preferring
-                    # an exact binary64 result so float charge sums also balance to 0.0.
+                    # Absorb the tiny rounding residual only into a group whose magnitude is
+                    # overwhelmingly larger than the residual (never polluting zero-charge or
+                    # tiny-charge conductors), preferring the largest exact-binary64 candidate
+                    # so binary64 face-charge sums also balance to 0.0.
                     residual = total - required_total
-                    nonzero_groups = sorted(
-                        (idx for idx, q in targets.items() if q != _ZERO),
+                    abs_res = abs(residual)
+                    large_groups = sorted(
+                        (idx for idx, q in targets.items() if abs(q) > abs_res * (1 << 40)),
                         key=lambda idx: abs(targets[idx]),
+                        reverse=True,
                     )
-                    if nonzero_groups:
+                    if not large_groups:
+                        large_groups = sorted(
+                            (idx for idx, q in targets.items() if q != _ZERO),
+                            key=lambda idx: abs(targets[idx]),
+                            reverse=True,
+                        )
+                    if large_groups:
                         def _is_exact_f64(val: Fraction) -> bool:
                             try:
                                 return Fraction(float(val)) == val
@@ -248,8 +257,8 @@ def _solve_coupling(
                                 return False
 
                         pick = next(
-                            (idx for idx in nonzero_groups if _is_exact_f64(targets[idx] - residual)),
-                            nonzero_groups[0],
+                            (idx for idx in large_groups if _is_exact_f64(targets[idx] - residual)),
+                            large_groups[0],
                         )
                         targets[pick] -= residual
             ref_id = (

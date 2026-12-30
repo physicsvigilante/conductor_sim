@@ -1260,9 +1260,11 @@ def _passive_unit_excitation_exact(
                     visited[nxt] = True
                     queue.append(nxt)
 
-    grounds = [node_b]
+    anchor = node_a if (problem.ground_nodes and node_a in problem.ground_nodes) else node_b
+    anchor_super = node_to_super[anchor]
+    grounds = [anchor]
     for cid, rep_node in enumerate(comp_rep):
-        if cid != comp_of[sb]:
+        if cid != comp_of[anchor_super]:
             grounds.append(rep_node)
 
     if comp_of[sa] != comp_of[sb]:
