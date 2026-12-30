@@ -178,6 +178,10 @@ class _BracketCandidate:
     """Converged 1-ULP sign-change bracket awaiting post-refusal classification."""
 
     seg_index: int
+    a: float
+    ra0: Fraction
+    b: float
+    rb0: Fraction
     lo: float
     ylo: float
     hi: float
@@ -189,6 +193,22 @@ class _BracketCandidate:
     s_right: Fraction | None
     y_left: float | None
     y_right: float | None
+
+
+def _probe_adjacent_guards(
+    evaluator: Callable[[float], float],
+    p: float,
+    seg_lo: float,
+    seg_hi: float,
+    seg_values: dict[float, float],
+    discovered_refusals: list[ParameterSweepSample],
+) -> None:
+    """Probe immediate 1-ULP neighbors of an exact hit inside [seg_lo, seg_hi] to capture adjacent guards."""
+    for p_adj in (nextafter(p, float("-inf")), nextafter(p, float("inf"))):
+        if seg_lo <= p_adj <= seg_hi and p_adj != p and p_adj not in seg_values:
+            probe = _eval_sample(evaluator, p_adj)
+            if probe.status != "ok" or probe.value is None:
+                discovered_refusals.append(probe)
 
 
 def _refine_root(
@@ -215,8 +235,10 @@ def _refine_root(
     slo = _sign_exact(ylo, target_f)
     shi = _sign_exact(yhi, target_f)
     if slo == 0:
+        _probe_adjacent_guards(evaluator, lo, seg_lo, seg_hi, seg_values, discovered_refusals)
         return ParameterRoot(lo, ylo, 0.0, (lo, lo)), None
     if shi == 0:
+        _probe_adjacent_guards(evaluator, hi, seg_lo, seg_hi, seg_values, discovered_refusals)
         return ParameterRoot(hi, yhi, 0.0, (hi, hi)), None
     if slo == shi:
         return None, None
@@ -233,12 +255,15 @@ def _refine_root(
         ymid = probe.value
         smid = _sign_exact(ymid, target_f)
         if smid == 0:
+            _probe_adjacent_guards(evaluator, mid, seg_lo, seg_hi, seg_values, discovered_refusals)
             return ParameterRoot(mid, ymid, 0.0, (mid, mid)), None
         if smid == slo:
             lo, ylo, slo = mid, ymid, smid
         else:
             hi, yhi, shi = mid, ymid, smid
 
+    ra0 = abs(Fraction(ya) - target_f)
+    rb0 = abs(Fraction(yb) - target_f)
     rlo = abs(Fraction(ylo) - target_f)
     rhi = abs(Fraction(yhi) - target_f)
     s_mid = (Fraction(yhi) - Fraction(ylo)) / (Fraction(hi) - Fraction(lo))
@@ -277,6 +302,10 @@ def _refine_root(
 
     return None, _BracketCandidate(
         seg_index=seg_index,
+        a=a,
+        ra0=ra0,
+        b=b,
+        rb0=rb0,
         lo=lo,
         ylo=ylo,
         hi=hi,
@@ -294,7 +323,9 @@ def _refine_root(
 def _classify_bracket_candidate(
     cand: _BracketCandidate,
     seg: list[ParameterSweepSample],
+    seg_params: list[float],
     refused_params: list[float],
+    comp_scale_cache: dict[tuple[int, int, int], Fraction | None],
     target_f: Fraction,
     root_rtol_f: Fraction,
 ) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
@@ -304,19 +335,38 @@ def _classify_bracket_candidate(
     idx_r = bisect_right(refused_params, cand.hi)
     next_refusal = refused_params[idx_r] if idx_r < len(refused_params) else float("inf")
 
-    comp_grid_res = [
-        abs(Fraction(s.value) - target_f)
-        for s in seg
-        if s.value is not None
-        and prev_refusal < s.parameter < next_refusal
-        and abs(Fraction(s.value) - target_f) > 0
-    ]
     min_final = min(cand.rlo, cand.rhi)
     max_final = max(cand.rlo, cand.rhi)
 
-    # 1. Reject poles (residual diverges beyond all admitted grid samples in this refusal-free component).
-    if comp_grid_res:
-        comp_scale = max(comp_grid_res)
+    # 1. Local pole / divergence check against coarse bracket endpoints in this refusal-free component.
+    local_cell_res: list[Fraction] = []
+    if prev_refusal < cand.a < next_refusal and cand.ra0 > 0:
+        local_cell_res.append(cand.ra0)
+    if prev_refusal < cand.b < next_refusal and cand.rb0 > 0:
+        local_cell_res.append(cand.rb0)
+    if local_cell_res and min_final > max(local_cell_res):
+        return None, ParameterSignChange(
+            (cand.lo, cand.hi),
+            (cand.ylo, cand.yhi),
+            "divergent sign change (pole-like residual growth)",
+        )
+
+    # Compute (and cache per disjoint refusal-free run) the component scale in O(1) amortized time.
+    cache_key = (cand.seg_index, idx_l, idx_r)
+    if cache_key not in comp_scale_cache:
+        lo_i = bisect_right(seg_params, prev_refusal)
+        hi_i = bisect_left(seg_params, next_refusal)
+        best_res: Fraction | None = None
+        for s in seg[lo_i:hi_i]:
+            if s.value is not None:
+                res_s = abs(Fraction(s.value) - target_f)
+                if res_s > 0 and (best_res is None or res_s > best_res):
+                    best_res = res_s
+        comp_scale_cache[cache_key] = best_res
+    cached_grid_scale = comp_scale_cache[cache_key]
+
+    if cached_grid_scale is not None:
+        comp_scale = cached_grid_scale
         if min_final > comp_scale:
             return None, ParameterSignChange(
                 (cand.lo, cand.hi),
@@ -570,6 +620,9 @@ def sweep_parameter(
                 if _sign_exact(s.value, target_f) == 0:
                     if s.parameter not in seen_params:
                         seen_params.add(s.parameter)
+                        _probe_adjacent_guards(
+                            evaluator, s.parameter, seg_lo, seg_hi, seg_values, discovered_refusals
+                        )
                         roots_out.append(ParameterRoot(s.parameter, s.value, 0.0, (s.parameter, s.parameter)))
                 if idx + 1 < len(seg):
                     s_next = seg[idx + 1]
@@ -730,10 +783,18 @@ def sweep_parameter(
     # bracket's refusal-free component (never borrowing scale from across a discovered guard).
     if target_f is not None:
         refused_params = sorted(p for p, s in by_param.items() if s.status != "ok")
+        seg_params_list = [[s.parameter for s in seg] for seg in segments]
+        comp_scale_cache: dict[tuple[int, int, int], Fraction | None] = {}
         seen_unresolved: set[tuple[float, float]] = set()
         for cand in bracket_candidates:
             refined, unresolved = _classify_bracket_candidate(
-                cand, segments[cand.seg_index], refused_params, target_f, root_rtol_f
+                cand,
+                segments[cand.seg_index],
+                seg_params_list[cand.seg_index],
+                refused_params,
+                comp_scale_cache,
+                target_f,
+                root_rtol_f,
             )
             if refined is not None and refined.parameter not in seen_params:
                 seen_params.add(refined.parameter)

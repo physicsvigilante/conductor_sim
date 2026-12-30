@@ -556,3 +556,58 @@ def test_m49_sol_v6_reproducers():
     html_nj = render_parameter_sweep_html(res_nj)
     polylines = re.findall(r'<polyline [^>]*points="([^"]+)"', html_nj)
     assert all(len(pts.split()) <= 2 for pts in polylines)
+
+
+def test_m49_sol_v7_reproducers():
+    from math import ulp
+    import re
+    import time
+
+    u1 = ulp(1.0)
+
+    # P2 #1: exact bisection hit (and exact grid hit) still probes adjacent 1-ULP guards
+    def _exact_with_guard(x: float) -> float:
+        i = round((x - 1.0) / u1)
+        if i == 3:
+            raise ValueError("guard at i=3")
+        return float(i - 2)
+
+    for ns in (3, 5):
+        res_ex = sweep_parameter(
+            _exact_with_guard, (1.0, 1.0 + 8.0 * u1), num_samples=ns, target=0.0, find_extrema=False
+        )
+        assert len(res_ex.roots) == 1
+        assert res_ex.roots[0].parameter == 1.0 + 2.0 * u1
+        assert res_ex.roots[0].residual == 0.0
+        assert res_ex.refused_count == 1
+        assert any(s.parameter == 1.0 + 3.0 * u1 and s.status == "refused" for s in res_ex.samples)
+        html_ex = render_parameter_sweep_html(res_ex)
+        polylines = re.findall(r'<polyline [^>]*points="([^"]+)"', html_ex)
+        assert len(polylines) == (1 if ns == 3 else 2)
+        assert 'stroke="#ef4444"' in html_ex
+
+    # P2 #2: distant 1e9 grid value cannot defeat the local coarse-bracket divergence check
+    vals = (-1.0, -20.0, -10.0, 10.0, 20.0, 1.0, 1.0)
+
+    def _local_div(x: float) -> float:
+        i = round((x - 1.0) / u1)
+        return vals[i] if i <= 6 else 1e9
+
+    res_div = sweep_parameter(_local_div, (1.0, 1.0 + 12.0 * u1), num_samples=3, target=0.0, find_extrema=False)
+    assert res_div.roots == ()
+    assert len(res_div.unresolved_sign_changes) == 1
+    assert "divergent" in res_div.unresolved_sign_changes[0].reason
+
+    # P2 #3: 1,025-sample alternating sweep runs in linear time (not quadratic)
+    t0 = time.perf_counter()
+    res_osc = sweep_parameter(
+        lambda x: (-1.0, 1.0)[round((x - 1.0) / u1) % 2],
+        (1.0, 1.0 + 1024.0 * u1),
+        num_samples=1025,
+        target=0.0,
+        find_extrema=False,
+    )
+    elapsed = time.perf_counter() - t0
+    assert res_osc.roots == ()
+    assert len(res_osc.unresolved_sign_changes) == 1024
+    assert elapsed < 1.0
