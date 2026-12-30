@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field, replace
 from fractions import Fraction
 from math import nextafter, ulp
+import sys
 from types import MappingProxyType
 
 from .model import FixedNetCharge, FixedPotential, Grounded
@@ -883,7 +884,12 @@ def _solve_network_core(
             exceeds = abs(dv) > v_max
             if exceeds:
                 violations.append(cap.branch_id)
-            margin_f = _representable(margin, "breakdown margin")
+            try:
+                margin_f = float(margin)
+            except OverflowError as exc:
+                raise UnsupportedProblem("breakdown margin outside the binary64 range") from exc
+            if margin < _ZERO and margin_f == 0.0:
+                margin_f = -ulp(0.0)
         else:
             margin_f = None
             exceeds = False
@@ -907,26 +913,51 @@ def _solve_network_core(
         stack = block.stack
         if isinstance(stack, PlanarStackProblem):
             v_blk = tuple(node_v_exact[block.terminal_nodes[pid]] for pid in stack.plate_ids)
-            solved_groups = tuple(
-                ConductorGroup((pid,), FixedPotential(_representable(v, "plate potential")))
-                for pid, v in zip(stack.plate_ids, v_blk)
-            )
-            solved_stack = replace(stack, groups=solved_groups, voltage_reference=None)
+            raw_blk = _solve_planar_stack(stack, fixed_voltages=v_blk)
+            q_blk = raw_blk._state.charges
+            v_floats = tuple(_representable(v, "plate potential") for v in v_blk)
+            q_floats = [_representable(q, "plate charge") for q in q_blk]
+            exact_v_mask = tuple(Fraction(vf) == ve for vf, ve in zip(v_floats, v_blk))
+            if any(exact_v_mask):
+                solved_groups = tuple(
+                    ConductorGroup((pid,), FixedPotential(vf) if is_ex else FixedNetCharge(qf))
+                    for pid, vf, qf, is_ex in zip(stack.plate_ids, v_floats, q_floats, exact_v_mask)
+                )
+                solved_stack = replace(stack, groups=solved_groups, voltage_reference=None)
+            else:
+                q_res = sum((Fraction(qf) for qf in q_floats), _ZERO)
+                if q_res != _ZERO:
+                    idx_max = max(range(len(q_floats)), key=lambda j: abs(q_floats[j]))
+                    q_floats[idx_max] = float(Fraction(q_floats[idx_max]) - q_res)
+                solved_groups = tuple(
+                    ConductorGroup((pid,), FixedNetCharge(qf))
+                    for pid, qf in zip(stack.plate_ids, q_floats)
+                )
+                solved_stack = replace(
+                    stack,
+                    groups=solved_groups,
+                    voltage_reference=PlanarVoltageReference(stack.plate_ids[0], v_floats[0]),
+                )
             sol_blk = _solve_planar_stack(solved_stack, fixed_voltages=v_blk)
-            q_blk = sol_blk._state.charges
             for pid, q_p in zip(stack.plate_ids, q_blk):
                 node_q_exact[block.terminal_nodes[pid]] += q_p
         else:
             assert block.infinity_node is not None
             v_inf = node_v_exact[block.infinity_node]
             v_blk = tuple(node_v_exact[block.terminal_nodes[cid]] - v_inf for cid in stack.conductor_ids)
+            raw_blk = _solve_spherical_stack(stack, fixed_voltages=v_blk)
+            q_blk = raw_blk._state.charges
+            v_floats = tuple(_representable(v, "conductor potential") for v in v_blk)
+            q_floats = tuple(_representable(q, "conductor charge") for q in q_blk)
             solved_groups = tuple(
-                ConductorGroup((cid,), FixedPotential(_representable(v, "conductor potential")))
-                for cid, v in zip(stack.conductor_ids, v_blk)
+                ConductorGroup(
+                    (cid,),
+                    FixedPotential(vf) if Fraction(vf) == ve else FixedNetCharge(qf),
+                )
+                for cid, vf, ve, qf in zip(stack.conductor_ids, v_floats, v_blk, q_floats)
             )
             solved_stack = replace(stack, groups=solved_groups)
             sol_blk = _solve_spherical_stack(solved_stack, fixed_voltages=v_blk)
-            q_blk = sol_blk._state.charges
             for cid, q_c in zip(stack.conductor_ids, q_blk):
                 node_q_exact[block.terminal_nodes[cid]] += q_c
             node_q_exact[block.infinity_node] -= sum(q_blk, _ZERO)
@@ -1144,9 +1175,13 @@ def max_safe_terminal_voltage_v(problem: CapacitiveNetworkProblem, node_a: str, 
             "no voltage-stressed capacitor between the terminals specifies breakdown_voltage_v"
         )
     v_exact = min(limits)
-    v_float = _representable(v_exact, "maximum safe terminal voltage")
+    if v_exact > Fraction(sys.float_info.max):
+        return sys.float_info.max
+    v_float = float(v_exact)
     if Fraction(v_float) > v_exact:
         v_float = nextafter(v_float, 0.0)
+    if v_float == 0.0 and v_exact > _ZERO:
+        raise UnsupportedProblem("maximum safe terminal voltage outside the binary64 range")
     return v_float
 
 

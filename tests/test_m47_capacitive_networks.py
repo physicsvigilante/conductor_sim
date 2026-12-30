@@ -706,3 +706,119 @@ def test_m47_sol_v1_reproducers():
     # S1 carries +12 uC (from 24 uC on C1 splitting evenly to 12 uC on C1 and 12 uC on C2)
     assert "<td>12</td>" in visible_html
     assert "<td>-12</td>" in visible_html
+
+
+def test_m47_sol_v2_reproducers():
+    import sys
+
+    # 1a. Embedded planar stack at 2**54 V and 2**54 + 1 V retains exact energy & 0 J self-transition
+    pl2 = PlanarStackProblem(
+        ("L", "R"),
+        (0.0, 0.01),
+        0.04,
+        (ConductorGroup(("L",), Grounded()), ConductorGroup(("R",), Grounded())),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+    )
+    sol_hi = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("P", pl2, {"L": "nL", "R": "nR"}),),
+            sources=(
+                VoltageSource("V_base", "nR", "gnd", float(2**54)),
+                VoltageSource("V_diff", "nL", "nR", 1.0),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_pl = sol_hi.stack_results["P"]
+    assert b_pl.field_energy_j > 0.0
+    assert isclose(solve_planar_stack(b_pl.problem).field_energy_j, b_pl.field_energy_j, rel_tol=1e-13)
+    qs_pl = quasistatic_stack_transition(b_pl, b_pl.problem)
+    assert qs_pl.external_work_j == 0.0
+    assert qs_pl.delta_field_energy_j == 0.0
+
+    # 1b. Ordinary 3-plate divider with 2/3 V floating middle plate gives exact 0.0 J self-transition
+    pl3 = PlanarStackProblem(
+        ("P1", "P2", "P3"),
+        (0.0, 0.01, 0.03),
+        0.05,
+        (
+            ConductorGroup(("P1",), Grounded()),
+            ConductorGroup(("P2",), FixedNetCharge(0.0)),
+            ConductorGroup(("P3",), Grounded()),
+        ),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+    )
+    sol_div = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("D", pl3, {"P1": "n1", "P2": "n2", "P3": "n3"}),),
+            sources=(VoltageSource("V", "n3", "n1", 1.0),),
+            ground_nodes=("n1",),
+        )
+    )
+    b_div = sol_div.stack_results["D"]
+    assert isclose(b_div.plate_results[1].potential_v, 1.0 / 3.0, rel_tol=1e-13)
+    qs_div = quasistatic_stack_transition(b_div, b_div.problem)
+    assert qs_div.external_work_j == 0.0
+
+    # 1c. Embedded spherical stack at 2**54 V shell and 2**54 + 1 V core retains core charge on re-solve
+    sp2 = SphericalStackProblem(
+        (ConcentricConductor("core", 0.0, 0.04), ConcentricConductor("shell", 0.08, 0.10)),
+        (ConductorGroup(("core",), Grounded()), ConductorGroup(("shell",), Grounded())),
+    )
+    sol_sp_hi = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("S", sp2, {"core": "nc", "shell": "ns"}, infinity_node="inf"),),
+            sources=(
+                VoltageSource("V_sh", "ns", "inf", float(2**54)),
+                VoltageSource("V_cs", "nc", "ns", 1.0),
+            ),
+            ground_nodes=("inf",),
+        )
+    )
+    b_sp = sol_sp_hi.stack_results["S"]
+    assert b_sp.conductor_results[0].net_charge_c > 0.0
+    assert isclose(
+        solve_spherical_stack(b_sp.problem).conductor_results[0].net_charge_c,
+        b_sp.conductor_results[0].net_charge_c,
+        rel_tol=1e-13,
+    )
+    qs_sp = quasistatic_stack_transition(b_sp, b_sp.problem)
+    assert qs_sp.external_work_j == 0.0
+
+    # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
+    p_sub = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C1", "a", "m", float(2**1000), breakdown_voltage_v=1e-310),
+            CapacitorBranch("C2", "m", "b", float(2**1001)),
+        )
+    )
+    v_sub = max_safe_terminal_voltage_v(p_sub, "a", "b")
+    sol_sub = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            capacitors=p_sub.capacitors,
+            sources=(VoltageSource("V", "a", "b", v_sub),),
+            ground_nodes=("b",),
+        )
+    )
+    assert sol_sub.breakdown_violations == ()
+    assert sol_sub.capacitor_result("C1").breakdown_margin_v >= 0.0
+
+    # 2b. Safe voltage above sys.float_info.max caps cleanly to sys.float_info.max and solves safely
+    p_huge = CapacitiveNetworkProblem(
+        capacitors=(
+            CapacitorBranch("C1", "a", "m", 1e-308, breakdown_voltage_v=1e308),
+            CapacitorBranch("C2", "m", "b", 1e-308, breakdown_voltage_v=1e308),
+        )
+    )
+    v_huge = max_safe_terminal_voltage_v(p_huge, "a", "b")
+    assert v_huge == sys.float_info.max
+    sol_huge = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            capacitors=p_huge.capacitors,
+            sources=(VoltageSource("V", "a", "b", v_huge),),
+            ground_nodes=("b",),
+        )
+    )
+    assert sol_huge.breakdown_violations == ()
