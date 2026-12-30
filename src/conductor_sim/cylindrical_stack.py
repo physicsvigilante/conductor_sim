@@ -698,35 +698,76 @@ def _solve_cylindrical_stack(
         )
         return _assemble_solution(state)
 
-    group_min_abs: dict[int, Fraction] | None = None
+    group_abs_bounds: dict[int, tuple[Fraction, Fraction]] | None = None
+    gap_abs_bounds: tuple[tuple[Fraction, Fraction], ...] | None = None
     if initial_charges is None and lambda_axis != _ZERO:
         half_u = Fraction(ulp(0.0)) / 2
+        max_f64_edge = Fraction(sys.float_info.max) + Fraction(ulp(sys.float_info.max)) / 2
+        zero_ref_idx: int | None = None
+        if problem.voltage_reference is not None and problem.voltage_reference.potential_v == 0.0:
+            zero_ref_idx = problem.conductor_ids.index(problem.voltage_reference.conductor_id)
+
+        def _gap_charge_bounds(g: int) -> tuple[Fraction, Fraction]:
+            min_g = half_u
+            max_g = max_f64_edge
+
+            def _add_coeff(c: Fraction) -> None:
+                nonlocal min_g, max_g
+                if c > _ZERO:
+                    min_g = max(min_g, half_u / c)
+                    max_g = min(max_g, max_f64_edge / c)
+
+            _add_coeff(1 / length_f)
+            r_left_out = Fraction(conductors[g].outer_radius_m)
+            r_right_in = Fraction(conductors[g + 1].inner_radius_m)
+            _add_coeff(1 / (two_pi_l * r_left_out))
+            if r_right_in > _ZERO:
+                _add_coeff(1 / (two_pi_l * r_right_in))
+            sub = gap_sublayers[g]
+            s_gap = _ZERO
+            for lo, hi, kappa, _ln_r, s_layer, _bd in sub:
+                s_gap += s_layer
+                _add_coeff(1 / (two_pi_l * lo))
+                _add_coeff(1 / (two_pi_l * hi))
+                _add_coeff(1 / (two_pi_eps0_l * kappa * lo))
+                _add_coeff(1 / (two_pi_eps0_l * kappa * hi))
+                pol_factor = abs(1 - 1 / kappa)
+                if pol_factor > _ZERO:
+                    _add_coeff(pol_factor / (two_pi_l * lo))
+                    _add_coeff(pol_factor / (two_pi_l * hi))
+            if zero_ref_idx is not None and zero_ref_idx in (g, g + 1):
+                _add_coeff(s_gap)
+            if problem.gap_layers is not None:
+                r0, _, k0, *_ = sub[0]
+                f0 = abs(1 - 1 / k0)
+                if f0 > _ZERO:
+                    _add_coeff(f0)
+                    _add_coeff(f0 / (two_pi_l * r0))
+                _, r_end, kl, *_ = sub[-1]
+                fl = abs(1 - 1 / kl)
+                if fl > _ZERO:
+                    _add_coeff(fl)
+                    _add_coeff(fl / (two_pi_l * r_end))
+                for idx_l in range(len(sub) - 1):
+                    _, r_if, k1, *_ = sub[idx_l]
+                    k2 = sub[idx_l + 1][2]
+                    dk = abs(1 / k2 - 1 / k1)
+                    if dk > _ZERO:
+                        _add_coeff(dk)
+                        _add_coeff(dk / (two_pi_l * r_if))
+            return (min_g, max_g)
+
+        gap_abs_bounds = tuple(_gap_charge_bounds(g) for g in range(len(conductors) - 1))
         outer_id = conductors[-1].conductor_id
-        outer_r_in = Fraction(conductors[-1].inner_radius_m)
-        outer_gap_layers = gap_sublayers[-1]
-        group_min_abs = {}
+        group_abs_bounds = {}
         for g_idx, grp in enumerate(problem.groups):
             if len(grp.members) == 1:
-                min_q = half_u * length_f
+                min_q = max(half_u, half_u * length_f)
+                max_q = min(max_f64_edge, max_f64_edge * length_f)
                 if grp.members[0] == outer_id:
-                    if outer_r_in > _ZERO:
-                        min_q = max(min_q, half_u * two_pi_l * outer_r_in)
-                    # Outermost singleton shell carries Q_enc = -Q_outer across the outermost gap,
-                    # so include all gap-layer field/displacement/polarization/bound-charge divisors.
-                    for lo, hi, kappa, _ln_r, _s_layer, _bd in outer_gap_layers:
-                        min_q = max(min_q, half_u * two_pi_l * hi)
-                        min_q = max(min_q, half_u * two_pi_eps0_l * kappa * hi)
-                        pol_factor = abs(1 - 1 / kappa)
-                        if pol_factor > _ZERO:
-                            min_q = max(min_q, half_u * two_pi_l * hi / pol_factor)
-                    if problem.gap_layers is not None:
-                        for idx_l in range(len(outer_gap_layers) - 1):
-                            _, r_if, k1, *_ = outer_gap_layers[idx_l]
-                            k2 = outer_gap_layers[idx_l + 1][2]
-                            dk = abs(1 / k2 - 1 / k1)
-                            if dk > _ZERO:
-                                min_q = max(min_q, half_u * two_pi_l * r_if / dk)
-                group_min_abs[g_idx] = min_q
+                    min_q = max(min_q, gap_abs_bounds[-1][0])
+                    max_q = min(max_q, gap_abs_bounds[-1][1])
+                group_abs_bounds[g_idx] = (min_q, max_q)
 
     state = _solve_coupling(
         coupling,
@@ -738,7 +779,8 @@ def _solve_cylindrical_stack(
         stack_label="cylindrical",
         decimal_required_total=-q_axis_dec,
         conserved_fixed_groups=conserved_fixed_groups,
-        group_min_abs_charges=group_min_abs,
+        group_abs_charge_bounds=group_abs_bounds,
+        gap_abs_charge_bounds=gap_abs_bounds,
     )
     return _assemble_solution(state)
 

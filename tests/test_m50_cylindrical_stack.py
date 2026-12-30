@@ -1306,3 +1306,72 @@ class TestSolV4RegressionProbes:
             )
             assert tuple(c.net_charge_c for c in sol_c.conductor_results) == (-u, -9 * u)
             assert sol_c.gap_layer_fields[0].outer_polarization_c_per_m2 == u
+
+    def test_v11_total_bound_charge_and_interior_gap_chain_feasibility(self):
+        from math import log, ulp
+
+        u = ulp(0.0)
+        # v11 P2 #1: single-layer bound face charge and two-layer bound interface charge representability
+        shells1 = (ConcentricConductor("a", 1 / 64, 1 / 32), ConcentricConductor("b", 1 / 16, 1 / 8))
+        groups1 = (ConductorGroup(("a",), FixedNetCharge(-u)), ConductorGroup(("b",), FixedNetCharge(-9 * u)))
+        for layers in (
+            ((DielectricLayer(1 / 32, 1.0612),),),
+            ((DielectricLayer(1 / 64, 2.0), DielectricLayer(1 / 64, 2.261)),),
+        ):
+            for order in (groups1, groups1[::-1]):
+                sol = solve_cylindrical_stack(
+                    CylindricalStackProblem(
+                        shells1, 1.9375, order,
+                        axial_line_charge_c_per_m=5 * u,
+                        gap_layers=layers,
+                        voltage_reference=CylindricalVoltageReference("b", 0.0),
+                    )
+                )
+                assert tuple(c.net_charge_c for c in sol.conductor_results) == (-u, -9 * u)
+
+        # v11 P2 #2: 3-shell interior-gap feasibility DP keeps gap-0 inner surface density representable
+        shells2 = (
+            ConcentricConductor("a", 1 / 4, 1 / 2),
+            ConcentricConductor("b", 21 / 32, 3 / 4),
+            ConcentricConductor("c", 7 / 8, 1.0),
+        )
+        groups2 = (
+            ConductorGroup(("a",), FixedNetCharge(-5 * u)),
+            ConductorGroup(("b",), FixedNetCharge(13 * u)),
+            ConductorGroup(("c",), FixedNetCharge(-10 * u)),
+        )
+        for order in (groups2, groups2[::-1]):
+            sol2 = solve_cylindrical_stack(
+                CylindricalStackProblem(
+                    shells2, 1.25, order,
+                    axial_line_charge_c_per_m=2 * u,
+                    gap_layers=((DielectricLayer(5 / 32, 1.0),), (DielectricLayer(1 / 8, 1.5),)),
+                    voltage_reference=CylindricalVoltageReference("c", 0.0),
+                )
+            )
+            assert tuple(c.net_charge_c for c in sol2.conductor_results) == (-5 * u, 13 * u, -10 * u)
+            assert sol2.conductor_result("b").inner_sigma_c_per_m2 == u
+
+        # Potential-aware DP selection avoids cumulative-potential underflow on multi-shell and shifted gauges
+        shells3 = (
+            ConcentricConductor("a", 0.01, 0.02),
+            ConcentricConductor("b", 0.04, 0.05),
+            ConcentricConductor("c", 0.10, 0.12),
+        )
+        groups3 = (
+            ConductorGroup(("a",), FixedNetCharge(-7 * u)),
+            ConductorGroup(("b",), FixedNetCharge(4 * u)),
+            ConductorGroup(("c",), FixedNetCharge(-2 * u)),
+        )
+        # Choose permittivity so s_gap ~ 1 V/C (ln(2) / (2*pi*eps*L) ~ 1), making V_a near cancellation
+        eps_unit = log(2.0) / (2.0 * pi * 1.05)
+        for ref_id, ref_v in (("c", 0.0), ("b", -2 * u), ("a", 0.0)):
+            for order in (groups3, groups3[::-1]):
+                sol3 = solve_cylindrical_stack(
+                    CylindricalStackProblem(
+                        shells3, 1.05, order, permittivity_f_per_m=eps_unit,
+                        axial_line_charge_c_per_m=5 * u,
+                        voltage_reference=CylindricalVoltageReference(ref_id, ref_v),
+                    )
+                )
+                assert tuple(c.net_charge_c for c in sol3.conductor_results) == (-7 * u, 4 * u, -2 * u)
