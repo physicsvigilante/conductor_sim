@@ -899,6 +899,35 @@ def test_m47_sol_v2_reproducers():
     with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
         solve_planar_stack(b_max.problem)
 
+    # 1f. Sol v5: full-span (1 - 2**1023, 1 + 2**1023) planar stack stays centered & exact 0.0 J on self-transition
+    pl2_span = PlanarStackProblem(
+        ("A", "B"),
+        (0.0, 2.0),
+        float(2**-1070),
+        (ConductorGroup(("A",), Grounded()), ConductorGroup(("B",), Grounded())),
+        d_left_c_per_m2=0.0,
+        d_right_c_per_m2=0.0,
+        permittivity_f_per_m=1.0,
+    )
+    half_span = float(2**1023)
+    sol_span = solve_capacitive_network(
+        CapacitiveNetworkProblem(
+            blocks=(CoupledStackBlock("SPAN", pl2_span, {"A": "na", "B": "nb"}),),
+            sources=(
+                VoltageSource("V1", "nc", "gnd", 1.0),
+                VoltageSource("Va", "nc", "na", half_span),
+                VoltageSource("Vb", "nb", "nc", half_span),
+            ),
+            ground_nodes=("gnd",),
+        )
+    )
+    b_span = sol_span.stack_results["SPAN"]
+    qs_span = quasistatic_stack_transition(b_span, b_span.problem)
+    assert qs_span.external_work_j == 0.0
+    assert qs_span.delta_field_energy_j == 0.0
+    with pytest.raises(UnsupportedProblem, match="FixedNetCharge"):
+        solve_planar_stack(b_span.problem)
+
     # 2a. Subnormal breakdown margin at 1e-310 V does not crash when solving at max_safe_terminal_voltage_v
     p_sub = CapacitiveNetworkProblem(
         capacitors=(
