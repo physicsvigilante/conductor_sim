@@ -515,3 +515,44 @@ def test_m49_sol_v5_reproducers():
         sweep_parameter(lambda x: x, (0.0, 1.0), root_rtol=-0.1)
     with pytest.raises(ValueError):
         sweep_parameter(lambda x: x, (0.0, 1.0), root_rtol=1.5)
+
+
+def test_m49_sol_v6_reproducers():
+    from math import ulp
+    import re
+
+    u1 = ulp(1.0)
+
+    def _run(n: int, *, jump: bool):
+        def f(x: float) -> float:
+            i = (x - 1.0) / u1
+            if i == 3:
+                raise ValueError("guard")
+            if jump and i >= 4:
+                return 1e9
+            t = i - 1.5
+            if jump:
+                return t + (-0.375 if t < 0 else 0.375)
+            return t
+
+        return sweep_parameter(f, (1.0, 1.0 + 8.0 * u1), num_samples=n, target=0.0, find_extrema=False)
+
+    # P2 #1: refusal at 1+3*u splits the component so 1e9 across the guard never inflates root tolerance
+    for n in (3, 9):
+        res_j = _run(n, jump=True)
+        assert res_j.roots == ()
+        assert len(res_j.unresolved_sign_changes) == 1
+        assert res_j.unresolved_sign_changes[0].bracket == (1.0 + u1, 1.0 + 2.0 * u1)
+        assert res_j.refused_count >= 1
+        assert any(s.parameter == 1.0 + 3.0 * u1 and s.status == "refused" for s in res_j.samples)
+
+    # P2 #2: neighbor guard at 1+3*u is still probed/recorded even when bracket is unresolved,
+    # splitting the plotted SVG curve rather than bridging across the guard.
+    res_nj = _run(3, jump=False)
+    assert res_nj.roots == ()
+    assert len(res_nj.unresolved_sign_changes) == 1
+    assert res_nj.refused_count == 1
+    assert any(s.parameter == 1.0 + 3.0 * u1 and s.status == "refused" for s in res_nj.samples)
+    html_nj = render_parameter_sweep_html(res_nj)
+    polylines = re.findall(r'<polyline [^>]*points="([^"]+)"', html_nj)
+    assert all(len(pts.split()) <= 2 for pts in polylines)

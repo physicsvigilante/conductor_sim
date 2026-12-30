@@ -173,8 +173,27 @@ def _sign_exact(val: float, target_f: Fraction) -> int:
     return 0
 
 
+@dataclass(frozen=True, slots=True)
+class _BracketCandidate:
+    """Converged 1-ULP sign-change bracket awaiting post-refusal classification."""
+
+    seg_index: int
+    lo: float
+    ylo: float
+    hi: float
+    yhi: float
+    rlo: Fraction
+    rhi: Fraction
+    s_mid: Fraction
+    s_left: Fraction | None
+    s_right: Fraction | None
+    y_left: float | None
+    y_right: float | None
+
+
 def _refine_root(
     evaluator: Callable[[float], float],
+    seg_index: int,
     a: float,
     ya: float,
     b: float,
@@ -182,18 +201,14 @@ def _refine_root(
     seg_lo: float,
     seg_hi: float,
     seg_values: dict[float, float],
-    seg_scale: Fraction,
-    root_rtol_f: Fraction,
     target_f: Fraction,
     discovered_refusals: list[ParameterSweepSample],
-) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
-    """Refine a bracketed sign change via bisection.
+) -> tuple[ParameterRoot | None, _BracketCandidate | None]:
+    """Refine a bracketed sign change via bisection and probe immediate 1-ULP neighbors.
 
-    Returns ``(ParameterRoot, None)`` for an exact hit or a 1-ULP sign-change bracket
-    satisfying both residual convergence (``max(rlo, rhi) <= root_rtol * seg_scale``) and
-    two-sided 1-ULP secant consistency (``2 * |s_mid| <= 5 * |s_neighbor|``),
-    ``(None, ParameterSignChange)`` for any other 1-ULP sign change, and ``(None, None)``
-    if an interior refusal aborts the bracket.
+    Returns ``(ParameterRoot, None)`` for an exact hit, ``(None, _BracketCandidate)`` for a
+    converged 1-ULP opposite-sign bracket to be classified once all refusals are known, and
+    ``(None, None)`` if an interior refusal aborts the bracket.
     """
     lo, hi = a, b
     ylo, yhi = ya, yb
@@ -224,95 +239,140 @@ def _refine_root(
         else:
             hi, yhi, shi = mid, ymid, smid
 
-    # Choose endpoint with smaller exact residual magnitude
-    ra0 = abs(Fraction(ya) - target_f)
-    rb0 = abs(Fraction(yb) - target_f)
     rlo = abs(Fraction(ylo) - target_f)
     rhi = abs(Fraction(yhi) - target_f)
-    min_final = min(rlo, rhi)
-    max_final = max(rlo, rhi)
-    max_orig = max(ra0, rb0)
-    # 1. Reject poles (residual diverges beyond coarse bracket endpoints).
-    if min_final > max_orig:
-        return None, ParameterSignChange(
-            (lo, hi),
-            (ylo, yhi),
-            "divergent sign change (pole-like residual growth)",
-        )
-
-    # 2. Explicit residual-convergence requirement relative to the contiguous segment scale.
-    if max_final > root_rtol_f * seg_scale:
-        return None, ParameterSignChange(
-            (lo, hi),
-            (ylo, yhi),
-            "unresolved 1-ULP sign change (endpoint residual exceeds root_rtol * segment_scale)",
-        )
-
-    # 3. Two-sided 1-ULP secant-slope consistency within the contiguous admitted segment
-    # [seg_lo, seg_hi]. Allows up to 2.5x ratio to accommodate binary64 quantization (up to
-    # 2x on smooth roots such as x^2 - 2 = 0) while rejecting step jumps and slope jumps > 2.5x.
     s_mid = (Fraction(yhi) - Fraction(ylo)) / (Fraction(hi) - Fraction(lo))
+
+    # Always probe immediate 1-ULP neighbors inside [seg_lo, seg_hi] so any guard adjacent
+    # to [lo, hi] is discovered and recorded in samples/SVG even if the bracket is unresolved.
     s_left: Fraction | None = None
+    y_left: float | None = None
     lo_prev = nextafter(lo, float("-inf"))
     if seg_lo <= lo_prev < lo:
         if lo_prev in seg_values:
-            y_left: float | None = seg_values[lo_prev]
+            y_left = seg_values[lo_prev]
         else:
             p_left = _eval_sample(evaluator, lo_prev)
             if p_left.status == "ok" and p_left.value is not None:
                 y_left = p_left.value
             else:
                 discovered_refusals.append(p_left)
-                y_left = None
         if y_left is not None:
             s_left = (Fraction(ylo) - Fraction(y_left)) / (Fraction(lo) - Fraction(lo_prev))
 
     s_right: Fraction | None = None
+    y_right: float | None = None
     hi_next = nextafter(hi, float("inf"))
     if hi < hi_next <= seg_hi:
         if hi_next in seg_values:
-            y_right: float | None = seg_values[hi_next]
+            y_right = seg_values[hi_next]
         else:
             p_right = _eval_sample(evaluator, hi_next)
             if p_right.status == "ok" and p_right.value is not None:
                 y_right = p_right.value
             else:
                 discovered_refusals.append(p_right)
-                y_right = None
         if y_right is not None:
             s_right = (Fraction(y_right) - Fraction(yhi)) / (Fraction(hi_next) - Fraction(hi))
 
-    def _slope_consistent(s_neighbor: Fraction) -> bool:
-        return (s_neighbor * s_mid > 0) and (2 * abs(s_mid) <= 5 * abs(s_neighbor))
+    return None, _BracketCandidate(
+        seg_index=seg_index,
+        lo=lo,
+        ylo=ylo,
+        hi=hi,
+        yhi=yhi,
+        rlo=rlo,
+        rhi=rhi,
+        s_mid=s_mid,
+        s_left=s_left,
+        s_right=s_right,
+        y_left=y_left,
+        y_right=y_right,
+    )
 
-    if s_left is not None and s_right is not None:
-        certified = _slope_consistent(s_left) and _slope_consistent(s_right)
-    elif s_left is not None:
-        certified = _slope_consistent(s_left)
-    elif s_right is not None:
-        certified = _slope_consistent(s_right)
+
+def _classify_bracket_candidate(
+    cand: _BracketCandidate,
+    seg: list[ParameterSweepSample],
+    refused_params: list[float],
+    target_f: Fraction,
+    root_rtol_f: Fraction,
+) -> tuple[ParameterRoot | None, ParameterSignChange | None]:
+    """Classify a converged 1-ULP bracket using only admitted samples in its refusal-free component."""
+    idx_l = bisect_left(refused_params, cand.lo) - 1
+    prev_refusal = refused_params[idx_l] if idx_l >= 0 else float("-inf")
+    idx_r = bisect_right(refused_params, cand.hi)
+    next_refusal = refused_params[idx_r] if idx_r < len(refused_params) else float("inf")
+
+    comp_grid_res = [
+        abs(Fraction(s.value) - target_f)
+        for s in seg
+        if s.value is not None
+        and prev_refusal < s.parameter < next_refusal
+        and abs(Fraction(s.value) - target_f) > 0
+    ]
+    min_final = min(cand.rlo, cand.rhi)
+    max_final = max(cand.rlo, cand.rhi)
+
+    # 1. Reject poles (residual diverges beyond all admitted grid samples in this refusal-free component).
+    if comp_grid_res:
+        comp_scale = max(comp_grid_res)
+        if min_final > comp_scale:
+            return None, ParameterSignChange(
+                (cand.lo, cand.hi),
+                (cand.ylo, cand.yhi),
+                "divergent sign change (pole-like residual growth)",
+            )
+    else:
+        local_res = [cand.rlo, cand.rhi]
+        if cand.y_left is not None:
+            local_res.append(abs(Fraction(cand.y_left) - target_f))
+        if cand.y_right is not None:
+            local_res.append(abs(Fraction(cand.y_right) - target_f))
+        comp_scale = max(local_res)
+
+    # 2. Explicit residual-convergence requirement relative to the refusal-free component scale.
+    if max_final > root_rtol_f * comp_scale:
+        return None, ParameterSignChange(
+            (cand.lo, cand.hi),
+            (cand.ylo, cand.yhi),
+            "unresolved 1-ULP sign change (endpoint residual exceeds root_rtol * segment_scale)",
+        )
+
+    # 3. Two-sided 1-ULP secant-slope consistency (allows up to 2.5x ratio for binary64 quantization).
+    def _slope_consistent(s_neighbor: Fraction) -> bool:
+        return (s_neighbor * cand.s_mid > 0) and (2 * abs(cand.s_mid) <= 5 * abs(s_neighbor))
+
+    if cand.s_left is not None and cand.s_right is not None:
+        certified = _slope_consistent(cand.s_left) and _slope_consistent(cand.s_right)
+    elif cand.s_left is not None:
+        certified = _slope_consistent(cand.s_left)
+    elif cand.s_right is not None:
+        certified = _slope_consistent(cand.s_right)
     else:
         certified = False
     if not certified:
         return None, ParameterSignChange(
-            (lo, hi),
-            (ylo, yhi),
+            (cand.lo, cand.hi),
+            (cand.ylo, cand.yhi),
             "unresolved 1-ULP sign change (secant-slope discontinuity or sub-ULP transition)",
         )
 
-    if rlo <= rhi:
-        best_p, best_y = lo, ylo
-        res_exact = Fraction(ylo) - target_f
+    if cand.rlo <= cand.rhi:
+        best_p, best_y = cand.lo, cand.ylo
+        res_exact = Fraction(cand.ylo) - target_f
     else:
-        best_p, best_y = hi, yhi
-        res_exact = Fraction(yhi) - target_f
+        best_p, best_y = cand.hi, cand.yhi
+        res_exact = Fraction(cand.yhi) - target_f
     try:
         res_f = float(res_exact)
     except OverflowError:
-        return None, ParameterSignChange((lo, hi), (ylo, yhi), "root residual outside binary64 range")
+        return None, ParameterSignChange(
+            (cand.lo, cand.hi), (cand.ylo, cand.yhi), "root residual outside binary64 range"
+        )
     if not isfinite(res_f):
-        return None, ParameterSignChange((lo, hi), (ylo, yhi), "non-finite root residual")
-    return ParameterRoot(best_p, best_y, res_f, (lo, hi)), None
+        return None, ParameterSignChange((cand.lo, cand.hi), (cand.ylo, cand.yhi), "non-finite root residual")
+    return ParameterRoot(best_p, best_y, res_f, (cand.lo, cand.hi)), None
 
 
 def _is_tiny_interval(lo: float, hi: float) -> bool:
@@ -494,17 +554,17 @@ def sweep_parameter(
 
     discovered_refusals: list[ParameterSweepSample] = []
 
-    # 1. Roots / threshold crossings within contiguous admitted segments
+    # 1. Refine sign changes within contiguous admitted segments (exact hits recorded now;
+    # 1-ULP brackets classified after all refusals from root & extremum refinement are known).
     roots_out: list[ParameterRoot] = []
     unresolved_out: list[ParameterSignChange] = []
+    bracket_candidates: list[_BracketCandidate] = []
+    seen_params: set[float] = set()
     if target_f is not None:
-        seen_params: set[float] = set()
-        seen_unresolved: set[tuple[float, float]] = set()
-        for seg in segments:
+        for seg_idx, seg in enumerate(segments):
             seg_lo = seg[0].parameter
             seg_hi = seg[-1].parameter
             seg_values = {s.parameter: s.value for s in seg if s.value is not None}
-            seg_scale = max((abs(Fraction(v) - target_f) for v in seg_values.values()), default=Fraction(0))
             for idx, s in enumerate(seg):
                 assert s.value is not None
                 if _sign_exact(s.value, target_f) == 0:
@@ -517,8 +577,9 @@ def sweep_parameter(
                     s0 = _sign_exact(s.value, target_f)
                     s1 = _sign_exact(s_next.value, target_f)
                     if s0 != 0 and s1 != 0 and s0 != s1:
-                        refined, unresolved = _refine_root(
+                        exact_root, cand = _refine_root(
                             evaluator,
+                            seg_idx,
                             s.parameter,
                             s.value,
                             s_next.parameter,
@@ -526,19 +587,14 @@ def sweep_parameter(
                             seg_lo,
                             seg_hi,
                             seg_values,
-                            seg_scale,
-                            root_rtol_f,
                             target_f,
                             discovered_refusals,
                         )
-                        if refined is not None and refined.parameter not in seen_params:
-                            seen_params.add(refined.parameter)
-                            roots_out.append(refined)
-                        elif unresolved is not None and unresolved.bracket not in seen_unresolved:
-                            seen_unresolved.add(unresolved.bracket)
-                            unresolved_out.append(unresolved)
-        roots_out.sort(key=lambda r: r.parameter)
-        unresolved_out.sort(key=lambda u: u.bracket[0])
+                        if exact_root is not None and exact_root.parameter not in seen_params:
+                            seen_params.add(exact_root.parameter)
+                            roots_out.append(exact_root)
+                        elif cand is not None:
+                            bracket_candidates.append(cand)
 
     # 2. Global maximum and minimum (refining interior peaks/troughs AND edge cells of each segment)
     maximum: ParameterExtremum | None = None
@@ -669,6 +725,24 @@ def sweep_parameter(
         samples = tuple(by_param[p] for p in sorted(by_param))
         admitted_count = sum(1 for s in samples if s.status == "ok")
         refused_count = len(samples) - admitted_count
+
+    # 3. Classify converged 1-ULP sign-change brackets using only admitted samples in each
+    # bracket's refusal-free component (never borrowing scale from across a discovered guard).
+    if target_f is not None:
+        refused_params = sorted(p for p, s in by_param.items() if s.status != "ok")
+        seen_unresolved: set[tuple[float, float]] = set()
+        for cand in bracket_candidates:
+            refined, unresolved = _classify_bracket_candidate(
+                cand, segments[cand.seg_index], refused_params, target_f, root_rtol_f
+            )
+            if refined is not None and refined.parameter not in seen_params:
+                seen_params.add(refined.parameter)
+                roots_out.append(refined)
+            elif unresolved is not None and unresolved.bracket not in seen_unresolved:
+                seen_unresolved.add(unresolved.bracket)
+                unresolved_out.append(unresolved)
+        roots_out.sort(key=lambda r: r.parameter)
+        unresolved_out.sort(key=lambda u: u.bracket[0])
 
     return ParameterSweepResult(
         parameter_name=parameter_name,
